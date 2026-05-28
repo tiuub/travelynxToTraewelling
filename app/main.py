@@ -1,0 +1,1011 @@
+import json
+import logging
+import os
+import re
+import sqlite3
+import time
+from base64 import urlsafe_b64decode
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
+
+import requests
+
+
+DEFAULT_CONFIG_PATH = "config/config.json"
+DEFAULT_STATE_DB_PATH = "data/state.db"
+
+CATEGORIES = {
+    "nationalExpress": ["ICE", "RJX", "TGV", "THA", "ECE", "ExprD"],
+    "national": ["IC", "RJ", "IR", "EC", "D", "NJ", "ICD"],
+    "regionalExp": ["RE", "IRE"],
+    "regional": ["RB", "ag", "BRB", "NWB", "WFB", "SWE"],
+    "suburban": ["S"],
+}
+
+
+@dataclass
+class UserConfig:
+    name: str
+    travelynx_username: str
+    travelynx_password: str
+    traewelling_token: str
+    start_date_epoch: Optional[int]
+    default_operator_id: Optional[int]
+    checkin_visibility: int
+    checkin_business: int
+
+
+@dataclass
+class AppConfig:
+    poll_interval_seconds: int
+    request_timeout_seconds: int
+    retry_count: int
+    users: List[UserConfig]
+    operators_url: str
+    operators_path: str
+
+
+class StateStore:
+    def __init__(self, db_path: str) -> None:
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        self.conn = sqlite3.connect(db_path)
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS transfers (
+                user_name TEXT NOT NULL,
+                journey_id INTEGER NOT NULL,
+                trip_id INTEGER,
+                checkin_id INTEGER,
+                transferred_at TEXT NOT NULL,
+                PRIMARY KEY (user_name, journey_id)
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS station_cache (
+                eva TEXT PRIMARY KEY,
+                station_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.commit()
+
+    def is_transferred(self, user_name: str, journey_id: int) -> bool:
+        cur = self.conn.execute(
+            "SELECT 1 FROM transfers WHERE user_name = ? AND journey_id = ?",
+            (user_name, journey_id),
+        )
+        return cur.fetchone() is not None
+
+    def mark_transferred(
+        self,
+        user_name: str,
+        journey_id: int,
+        trip_id: Optional[int],
+        checkin_id: Optional[int],
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO transfers (user_name, journey_id, trip_id, checkin_id, transferred_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (user_name, journey_id, trip_id, checkin_id, datetime.now(timezone.utc).isoformat()),
+        )
+        self.conn.commit()
+
+    def get_station_id(self, eva: int) -> Optional[str]:
+        cur = self.conn.execute(
+            "SELECT station_id FROM station_cache WHERE eva = ?",
+            (str(eva),),
+        )
+        row = cur.fetchone()
+        return row[0] if row else None
+
+    def set_station_id(self, eva: int, station_id: str) -> None:
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO station_cache (eva, station_id, updated_at)
+            VALUES (?, ?, ?)
+            """,
+            (str(eva), station_id, datetime.now(timezone.utc).isoformat()),
+        )
+        self.conn.commit()
+
+
+class TravelynxClient:
+    BASE_URL = "https://travelynx.de"
+
+    def __init__(self, timeout_seconds: int) -> None:
+        self.timeout_seconds = timeout_seconds
+        self._sessions: Dict[str, requests.Session] = {}
+
+    def _extract_csrf_token(self, html: str) -> Optional[str]:
+        match = re.search(r'name=["\']csrf_token["\']\s+value=["\']([^"\']+)["\']', html)
+        if match:
+            return match.group(1)
+        return None
+
+    def _extract_csrf_from_mojolicious_cookie(self, session: requests.Session) -> Optional[str]:
+        cookie_value = session.cookies.get("mojolicious")
+        if not cookie_value:
+            return None
+
+        # Mojolicious signed cookie format is often "<payload>--<signature>".
+        payload_part = cookie_value.split("--", 1)[0]
+
+        # Add base64 padding for urlsafe decoding when needed.
+        padding = "=" * (-len(payload_part) % 4)
+        try:
+            decoded = urlsafe_b64decode((payload_part + padding).encode("utf-8")).decode("utf-8")
+            maybe_json = json.loads(decoded)
+            token = maybe_json.get("csrf_token")
+            if isinstance(token, str) and token:
+                return token
+        except Exception:  # noqa: BLE001
+            return None
+
+        return None
+
+    def _is_authenticated_session(self, session: requests.Session) -> bool:
+        probe = session.get(f"{self.BASE_URL}/history.json", timeout=self.timeout_seconds)
+        if probe.status_code != 200:
+            return False
+
+        try:
+            payload = probe.json()
+        except ValueError:
+            return False
+
+        return isinstance(payload, list)
+
+    def _build_authenticated_session(self, user: UserConfig) -> requests.Session:
+        session = requests.Session()
+        session.headers.update({"User-Agent": "travelynx-to-traewelling-sync/1.0"})
+
+        login_page = session.get(f"{self.BASE_URL}/login", timeout=self.timeout_seconds)
+        login_page.raise_for_status()
+
+        csrf_token = self._extract_csrf_token(login_page.text)
+        if not csrf_token:
+            csrf_token = self._extract_csrf_from_mojolicious_cookie(session)
+
+        payload = {
+            "user": user.travelynx_username,
+            "password": user.travelynx_password,
+            "action": "login",
+        }
+        if csrf_token:
+            payload["csrf_token"] = csrf_token
+
+        login_response = session.post(
+            f"{self.BASE_URL}/login",
+            data=payload,
+            timeout=self.timeout_seconds,
+        )
+        login_response.raise_for_status()
+
+        if not self._is_authenticated_session(session):
+            raise RuntimeError("Travelynx login failed: authenticated probe request did not succeed")
+
+        return session
+
+    def _get_authenticated_session(self, user: UserConfig) -> requests.Session:
+        session = self._sessions.get(user.name)
+        if session is None:
+            session = self._build_authenticated_session(user)
+            self._sessions[user.name] = session
+        return session
+
+    def _get_json(self, user: UserConfig, path: str) -> Any:
+        session = self._get_authenticated_session(user)
+        response = session.get(f"{self.BASE_URL}{path}", timeout=self.timeout_seconds)
+
+        # Session may expire; recreate once and retry.
+        if response.status_code in (401, 403):
+            session = self._build_authenticated_session(user)
+            self._sessions[user.name] = session
+            response = session.get(f"{self.BASE_URL}{path}", timeout=self.timeout_seconds)
+
+        response.raise_for_status()
+        try:
+            return response.json()
+        except ValueError:
+            # Some auth failures can return HTML with status 200; refresh session once.
+            session = self._build_authenticated_session(user)
+            self._sessions[user.name] = session
+            retry_response = session.get(f"{self.BASE_URL}{path}", timeout=self.timeout_seconds)
+            retry_response.raise_for_status()
+            return retry_response.json()
+
+    def get_history(self, user: UserConfig) -> List[Dict[str, Any]]:
+        payload = self._get_json(user, "/history.json")
+        if not isinstance(payload, list):
+            raise ValueError("Travelynx history endpoint did not return a list")
+        logging.info("Fetched history for user=%s count=%s", user.name, len(payload))
+        return payload
+
+    def get_journey(self, user: UserConfig, journey_id: int) -> Dict[str, Any]:
+        payload = self._get_json(user, f"/journey/{journey_id}.json")
+        if not isinstance(payload, dict):
+            raise ValueError("Travelynx journey endpoint did not return an object")
+        return payload
+
+
+class TraewellingClient:
+    BASE_URL = "https://traewelling.de/api/v1"
+
+    def __init__(self, timeout_seconds: int, retry_count: int, operators_url: str, operators_path: str) -> None:
+        self.timeout_seconds = timeout_seconds
+        self.retry_count = retry_count
+        self.operators_url = operators_url
+        self.operators_path = operators_path
+        self._operators_cache: Optional[List[Dict[str, Any]]] = None
+
+    def _headers(self, user: UserConfig) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {user.traewelling_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    def _post_with_retry(self, user: UserConfig, endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        url = f"{self.BASE_URL}/{endpoint}"
+        last_error: Optional[Exception] = None
+
+        for attempt in range(1, self.retry_count + 1):
+            try:
+                response = requests.post(
+                    url,
+                    headers=self._headers(user),
+                    data=json.dumps(payload),
+                    timeout=self.timeout_seconds,
+                )
+                logging.info(json.dumps(payload))
+                if 200 <= response.status_code < 300:
+                    if response.text.strip():
+                        return response.json()
+                    return {}
+
+                logging.warning(
+                    "POST %s failed for user=%s attempt=%s status=%s body=%s",
+                    endpoint,
+                    user.name,
+                    attempt,
+                    response.status_code,
+                    response.text[:500],
+                )
+                last_error = RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                logging.warning("POST %s failed for user=%s attempt=%s error=%s", endpoint, user.name, attempt, exc)
+
+            time.sleep(min(2 * attempt, 10))
+
+        if last_error is None:
+            raise RuntimeError("Unknown error while posting payload")
+        raise last_error
+
+    def create_trip(self, user: UserConfig, payload: Dict[str, Any]) -> int:
+        response = self._post_with_retry(user, "trips", payload)
+        trip_id: Optional[int] = None
+
+        if isinstance(response.get("data"), dict) and isinstance(response["data"].get("id"), int):
+            trip_id = response["data"]["id"]
+        elif isinstance(response.get("id"), int):
+            trip_id = response["id"]
+
+        if trip_id is None:
+            raise ValueError(f"Could not read trip id from response: {response}")
+        logging.info("Created trip for user=%s trip_id=%s", user.name, trip_id)
+        return trip_id
+
+    def create_checkin(self, user: UserConfig, payload: Dict[str, Any]) -> Optional[int]:
+        response = self._post_with_retry(user, "trains/checkin", payload)
+
+        if isinstance(response.get("data"), dict) and isinstance(response["data"].get("id"), int):
+            return response["data"]["id"]
+        if isinstance(response.get("id"), int):
+            return response["id"]
+        return None
+
+    def get_station_by_eva(self, user: UserConfig, eva: int) -> Optional[str]:
+        url = f"{self.BASE_URL}/stations"
+        params = {
+            "identifier_provider": "ibnr",
+            "identifier": str(eva),
+        }
+        response = requests.get(
+            url,
+            headers=self._headers(user),
+            params=params,
+            timeout=self.timeout_seconds,
+        )
+        if response.status_code >= 400:
+            logging.warning("Station lookup failed eva=%s status=%s", eva, response.status_code)
+            return None
+
+        payload = response.json()
+        if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+            data = payload["data"]
+        elif isinstance(payload, list):
+            data = payload
+        else:
+            return None
+
+        if not data:
+            return None
+
+        item = data[0]
+        station_id = item.get("id")
+        if station_id is None:
+            return None
+        return str(station_id)
+
+    def _score_station_candidate(self, candidate: Dict[str, Any], station_name: str) -> int:
+        def normalize(value: str) -> str:
+            return re.sub(r"[^a-z0-9]+", "", value.casefold())
+
+        needle = normalize(station_name)
+        candidate_name = str(candidate.get("name") or "")
+        normalized_candidate_name = normalize(candidate_name)
+
+        score = 0
+        if normalized_candidate_name == needle:
+            score += 100
+        elif normalized_candidate_name.startswith(needle) or needle.startswith(normalized_candidate_name):
+            score += 60
+        elif needle and needle in normalized_candidate_name:
+            score += 40
+
+        if candidate.get("rilIdentifier"):
+            score += 30
+        if candidate.get("ibnr"):
+            score += 25
+
+        for identifier in candidate.get("identifiers", []) or []:
+            identifier_type = str(identifier.get("type") or "")
+            identifier_name = str(identifier.get("name") or "")
+            normalized_identifier_name = normalize(identifier_name)
+
+            if identifier_type == "de_db_ibnr":
+                score += 40
+            elif identifier_type == "de_db_ril100":
+                score += 35
+
+            if normalized_identifier_name == needle:
+                score += 20
+            elif needle and needle in normalized_identifier_name:
+                score += 10
+
+        return score
+
+    def get_station_by_name(self, user: UserConfig, station_name: str) -> Optional[str]:
+        query = station_name.strip()
+        if not query:
+            return None
+
+        url = f"{self.BASE_URL}/trains/station/autocomplete/{quote(query)}"
+        response = requests.get(
+            url,
+            headers=self._headers(user),
+            timeout=self.timeout_seconds,
+        )
+        if response.status_code >= 400:
+            logging.warning("Station autocomplete failed query=%s status=%s", query, response.status_code)
+            return None
+
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            return None
+
+        candidates = payload["data"]
+        if not candidates:
+            return None
+
+        best_candidate = max(candidates, key=lambda candidate: self._score_station_candidate(candidate, query))
+        station_id = best_candidate.get("id")
+        if station_id is None:
+            return None
+
+        logging.info(
+            "Resolved station by name query=%s candidate=%s station_id=%s",
+            query,
+            best_candidate.get("name"),
+            station_id,
+        )
+        return str(station_id)
+
+    def get_operators(self, user: UserConfig) -> List[Dict[str, Any]]:
+        if self._operators_cache is not None:
+            return self._operators_cache
+
+        if os.path.exists(self.operators_path):
+            try:
+                with open(self.operators_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                if isinstance(payload, list):
+                    self._operators_cache = payload
+                elif isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                    self._operators_cache = payload["data"]
+                else:
+                    self._operators_cache = []
+
+                logging.info(
+                    "Loaded operators from file path=%s count=%s",
+                    self.operators_path,
+                    len(self._operators_cache),
+                )
+                return self._operators_cache
+            except Exception as exc:  # noqa: BLE001
+                logging.warning("Could not read operators file path=%s error=%s", self.operators_path, exc)
+
+        try:
+            response = requests.get(
+                self.operators_url,
+                headers=self._headers(user),
+                timeout=self.timeout_seconds,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                self._operators_cache = payload["data"]
+            elif isinstance(payload, list):
+                self._operators_cache = payload
+            else:
+                self._operators_cache = []
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Could not load operators list: %s", exc)
+            self._operators_cache = []
+
+        return self._operators_cache
+
+
+def parse_iso_datetime_to_epoch(value: Optional[str]) -> Optional[int]:
+    if not value:
+        return None
+
+    fixed = value.replace("Z", "+00:00")
+    return int(datetime.fromisoformat(fixed).timestamp())
+
+
+def convert_time_from_epoch(value: Any) -> Optional[str]:
+    if value in (None, 0, "0", "0.0", "0.000000"):
+        return None
+
+    epoch = int(float(value))
+    dt = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def determine_category(train_type: str) -> str:
+    if not train_type:
+        return "regional"
+
+    for category, values in CATEGORIES.items():
+        if train_type in values:
+            return category
+
+    if train_type.startswith("S"):
+        return "suburban"
+    return "regional"
+
+
+def resolve_operator_id(
+    operator_name: Optional[str],
+    operators: List[Dict[str, Any]],
+    default_operator_id: Optional[int],
+) -> Optional[int]:
+    if operator_name:
+        def normalize(value: str) -> str:
+            return re.sub(r"[^a-z0-9]+", "", value.casefold())
+
+        needle_raw = operator_name.strip()
+        needle = needle_raw.casefold()
+        needle_norm = normalize(needle_raw)
+
+        best_operator_id: Optional[int] = None
+        best_score = -1
+
+        for operator in operators:
+            maybe_id = operator.get("id")
+            if not isinstance(maybe_id, int):
+                continue
+
+            name_raw = str(operator.get("name") or "").strip()
+            identifier_raw = str(operator.get("identifier") or "").strip()
+            name = name_raw.casefold()
+            identifier = identifier_raw.casefold()
+            name_norm = normalize(name_raw)
+            identifier_norm = normalize(identifier_raw)
+
+            score = 0
+
+            if needle and (needle == name or needle == identifier):
+                score += 240
+            elif needle and (needle in name or needle in identifier):
+                score += 120
+
+            if needle_norm and (needle_norm == name_norm or needle_norm == identifier_norm):
+                score += 180
+            elif needle_norm and (needle_norm in name_norm or needle_norm in identifier_norm):
+                score += 90
+
+            # Prefer records with a stable top-level identifier.
+            if identifier_raw:
+                score += 20
+
+            for nested in operator.get("identifiers", []) or []:
+                nested_type = str(nested.get("type") or "").casefold()
+                nested_identifier_raw = str(nested.get("identifier") or "").strip()
+                nested_name_raw = str(nested.get("name") or "").strip()
+                nested_identifier = nested_identifier_raw.casefold()
+                nested_name = nested_name_raw.casefold()
+                nested_identifier_norm = normalize(nested_identifier_raw)
+                nested_name_norm = normalize(nested_name_raw)
+
+                # Prefer hafas identifiers in general.
+                if nested_type == "hafas" and nested_identifier_raw:
+                    score += 40
+
+                if needle and (needle == nested_identifier or needle == nested_name):
+                    score += 220
+                    if nested_type == "hafas":
+                        score += 60
+                elif needle and (needle in nested_identifier or needle in nested_name):
+                    score += 110
+                    if nested_type == "hafas":
+                        score += 30
+
+                if needle_norm and (needle_norm == nested_identifier_norm or needle_norm == nested_name_norm):
+                    score += 150
+                elif needle_norm and (needle_norm in nested_identifier_norm or needle_norm in nested_name_norm):
+                    score += 75
+
+            if score > best_score:
+                best_score = score
+                best_operator_id = maybe_id
+
+        if best_operator_id is not None and best_score > 0:
+            logging.info(
+                "Resolved operator by best-fit operator_name=%s operator_id=%s score=%s",
+                operator_name,
+                best_operator_id,
+                best_score,
+            )
+            return best_operator_id
+
+    return default_operator_id
+
+
+def find_route_indices(journey: Dict[str, Any]) -> Tuple[int, int]:
+    route = journey.get("route") or []
+    if not route:
+        raise ValueError("Journey has no route")
+
+    dep_index = journey.get("route_dep_index")
+    arr_index = journey.get("route_arr_index")
+
+    if isinstance(dep_index, int) and isinstance(arr_index, int):
+        return dep_index, arr_index
+
+    from_eva = journey.get("from_eva")
+    to_eva = journey.get("to_eva")
+
+    dep_fallback = 0
+    arr_fallback = len(route) - 1
+
+    for idx, stop in enumerate(route):
+        if not isinstance(stop, list) or len(stop) < 2:
+            continue
+        eva = stop[1]
+        if from_eva is not None and str(eva) == str(from_eva):
+            dep_fallback = idx
+            break
+
+    for idx in range(dep_fallback, len(route)):
+        stop = route[idx]
+        if not isinstance(stop, list) or len(stop) < 2:
+            continue
+        eva = stop[1]
+        if to_eva is not None and str(eva) == str(to_eva):
+            arr_fallback = idx
+            break
+
+    return dep_fallback, arr_fallback
+
+
+def get_stop_meta(route_stop: Any) -> Dict[str, Any]:
+    if isinstance(route_stop, list) and len(route_stop) >= 3 and isinstance(route_stop[2], dict):
+        return route_stop[2]
+    return {}
+
+
+def resolve_station_id(
+    store: StateStore,
+    traewelling_client: TraewellingClient,
+    user: UserConfig,
+    eva: Optional[int],
+    station_name: Optional[str] = None,
+) -> Optional[str]:
+    if eva is None:
+        if station_name:
+            return traewelling_client.get_station_by_name(user, station_name)
+        return None
+
+    cached = store.get_station_id(eva)
+    if cached:
+        return cached
+
+    station_id = traewelling_client.get_station_by_eva(user, eva)
+    if not station_id and station_name:
+        station_id = traewelling_client.get_station_by_name(user, station_name)
+    if station_id:
+        store.set_station_id(eva, station_id)
+    return station_id
+
+
+def build_trip_payload(
+    journey: Dict[str, Any],
+    station_origin_id: str,
+    station_destination_id: str,
+    origin_departure_planned: Optional[str],
+    origin_departure_real: Optional[str],
+    destination_arrival_planned: Optional[str],
+    destination_arrival_real: Optional[str],
+    operator_id: Optional[int],
+    category: str,
+    stopovers: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    line_no = str(journey.get("no") or "").strip()
+    train_type = str(journey.get("type") or "").strip()
+    line = str(journey.get("line") or "").strip()
+    line_name = f"{line}" if line else f"{train_type} {line_no}".strip() if train_type or line_no else "Unknown"
+
+    return {
+        "lineName": line_name,
+        "journeyNumber": "",
+        "originId": station_origin_id,
+        "originDeparturePlanned": origin_departure_planned,
+        "originDepartureReal": origin_departure_real,
+        "destinationId": station_destination_id,
+        "destinationArrivalPlanned": destination_arrival_planned,
+        "destinationArrivalReal": destination_arrival_real,
+        "operatorId": operator_id,
+        "category": category,
+        "stopovers": stopovers,
+    }
+
+
+def build_checkin_payload(
+    user: UserConfig,
+    journey_id: int,
+    line_name: str,
+    start_station_id: str,
+    destination_station_id: str,
+    departure: Optional[str],
+    arrival: Optional[str],
+    trip_id: int,
+) -> Dict[str, Any]:
+    return {
+        "toot": False,
+        "chainPost": False,
+        "visibility": user.checkin_visibility,
+        "business": user.checkin_business,
+        "ibnr": False,
+        "tripId": str(trip_id),
+        "lineName": line_name,
+        "start": start_station_id,
+        "destination": destination_station_id,
+        "departure": departure,
+        "arrival": arrival,
+        "force": False,
+        "eventId": None,
+        "body": "imported from Travelynx (https://travelynx.de/journey/{})".format(journey_id) ,
+        "with": [],
+    }
+
+
+def load_config(config_path: str) -> AppConfig:
+    with open(config_path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+
+    config_dir = os.path.dirname(config_path) or "."
+    operators_path = raw.get("traewelling", {}).get("operators_path")
+    if not operators_path:
+        operators_path = os.path.join(config_dir, "operators.json")
+    elif not os.path.isabs(operators_path):
+        operators_path = os.path.join(config_dir, operators_path)
+
+    global_start_epoch = parse_iso_datetime_to_epoch(raw.get("start_date"))
+    users: List[UserConfig] = []
+
+    for user in raw.get("users", []):
+        user_start_epoch = parse_iso_datetime_to_epoch(user.get("start_date"))
+        users.append(
+            UserConfig(
+                name=user["name"],
+                travelynx_username=user["travelynx_username"],
+                travelynx_password=user["travelynx_password"],
+                traewelling_token=user["traewelling_token"],
+                start_date_epoch=user_start_epoch if user_start_epoch is not None else global_start_epoch,
+                default_operator_id=user.get("default_operator_id"),
+                checkin_visibility=int(user.get("checkin_visibility", 0)),
+                checkin_business=int(user.get("checkin_business", 0)),
+            )
+        )
+
+    return AppConfig(
+        poll_interval_seconds=int(raw.get("poll_interval_seconds", 300)),
+        request_timeout_seconds=int(raw.get("request_timeout_seconds", 20)),
+        retry_count=int(raw.get("retry_count", 3)),
+        users=users,
+        operators_url=raw.get("traewelling", {}).get("operators_url", "https://traewelling.de/api/v1/operators"),
+        operators_path=operators_path,
+    )
+
+
+def build_stopovers(
+    journey: Dict[str, Any],
+    store: StateStore,
+    traewelling_client: TraewellingClient,
+    user: UserConfig,
+) -> List[Dict[str, Any]]:
+    route = journey.get("route") or []
+    stopover_payload: List[Dict[str, Any]] = []
+
+    if len(route) <= 2:
+        return stopover_payload
+
+    # Trip creation should include the full train run; first/last stop are origin/destination.
+    for idx in range(1, len(route) - 1):
+        stop = route[idx]
+        if not isinstance(stop, list) or len(stop) < 2:
+            continue
+
+        stop_eva = stop[1]
+        try:
+            stop_eva_int = int(stop_eva)
+        except (TypeError, ValueError):
+            stop_eva_int = None
+
+        stop_name = str(stop[0]) if stop and stop[0] is not None else None
+        station_id = resolve_station_id(store, traewelling_client, user, stop_eva_int, stop_name)
+        if not station_id:
+            continue
+
+        meta = get_stop_meta(stop)
+        stopover_payload.append(
+            {
+                "stationId": station_id,
+                "arrival": convert_time_from_epoch(meta.get("sched_arr") or meta.get("sched_arr_ts")),
+                "arrivalReal": convert_time_from_epoch(meta.get("rt_arr") or meta.get("rt_arr_ts")),
+                "departure": convert_time_from_epoch(meta.get("sched_dep") or meta.get("sched_dep_ts")),
+                "departureReal": convert_time_from_epoch(meta.get("rt_dep") or meta.get("rt_dep_ts")),
+            }
+        )
+
+    return stopover_payload
+
+
+def should_import(history_item: Dict[str, Any], user: UserConfig) -> bool:
+    if user.start_date_epoch is None:
+        return True
+
+    checkin_ts = history_item.get("checkin_ts")
+    if checkin_ts is None:
+        return True
+
+    try:
+        item_epoch = int(float(checkin_ts))
+    except (TypeError, ValueError):
+        return True
+
+    return item_epoch >= user.start_date_epoch
+
+
+def sync_one_user(
+    user: UserConfig,
+    store: StateStore,
+    travelynx_client: TravelynxClient,
+    traewelling_client: TraewellingClient,
+) -> None:
+    logging.info("Sync start user=%s", user.name)
+    history = travelynx_client.get_history(user)
+    operators = traewelling_client.get_operators(user)
+
+    imported = 0
+    skipped = 0
+    failed = 0
+
+    # Travelynx history is usually latest first; oldest-first processing keeps chronology sane.
+    for item in sorted(history, key=lambda x: int(float(x.get("checkin_ts", 0)))):
+        journey_id = item.get("id")
+        if not isinstance(journey_id, int):
+            continue
+
+        if not should_import(item, user):
+            skipped += 1
+            continue
+
+        if store.is_transferred(user.name, journey_id):
+            skipped += 1
+            continue
+
+        try:
+            journey = travelynx_client.get_journey(user, journey_id)
+
+            from_eva = journey.get("from_eva")
+            to_eva = journey.get("to_eva")
+            if from_eva is None or to_eva is None:
+                raise ValueError("Journey has no from_eva/to_eva")
+
+            station_origin_id = resolve_station_id(
+                store,
+                traewelling_client,
+                user,
+                int(from_eva),
+                str(journey.get("from_name") or ""),
+            )
+            station_destination_id = resolve_station_id(
+                store,
+                traewelling_client,
+                user,
+                int(to_eva),
+                str(journey.get("to_name") or ""),
+            )
+            if not station_origin_id or not station_destination_id:
+                raise ValueError("Could not resolve origin or destination station ID")
+
+            route = journey.get("route") or []
+            if len(route) < 2:
+                raise ValueError("Journey route is too short")
+
+            first_stop = route[0]
+            last_stop = route[-1]
+            if not isinstance(first_stop, list) or len(first_stop) < 2:
+                raise ValueError("Invalid first route stop")
+            if not isinstance(last_stop, list) or len(last_stop) < 2:
+                raise ValueError("Invalid last route stop")
+
+            try:
+                full_origin_eva = int(first_stop[1])
+                full_destination_eva = int(last_stop[1])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Could not parse full-route EVA identifiers") from exc
+
+            trip_origin_name = str(first_stop[0]) if first_stop[0] is not None else ""
+            trip_destination_name = str(last_stop[0]) if last_stop[0] is not None else ""
+            trip_origin_id = resolve_station_id(store, traewelling_client, user, full_origin_eva, trip_origin_name)
+            trip_destination_id = resolve_station_id(
+                store,
+                traewelling_client,
+                user,
+                full_destination_eva,
+                trip_destination_name,
+            )
+            if not trip_origin_id or not trip_destination_id:
+                raise ValueError("Could not resolve full-route origin or destination station ID")
+
+            operator_name: Optional[str] = None
+            user_data = journey.get("user_data")
+            if isinstance(user_data, dict) and isinstance(user_data.get("operators"), list) and user_data["operators"]:
+                op = user_data["operators"][0]
+                if isinstance(op, str):
+                    operator_name = op
+
+            operator_id = resolve_operator_id(operator_name, operators, user.default_operator_id)
+            if operator_id is None:
+                raise ValueError("Could not resolve operatorId and no default_operator_id configured")
+
+            category = determine_category(str(journey.get("type") or ""))
+            stopovers = build_stopovers(journey, store, traewelling_client, user)
+
+            first_meta = get_stop_meta(first_stop)
+            last_meta = get_stop_meta(last_stop)
+            trip_origin_departure_planned = convert_time_from_epoch(first_meta.get("sched_dep") or first_meta.get("sched_dep_ts"))
+            trip_origin_departure_real = convert_time_from_epoch(first_meta.get("rt_dep") or first_meta.get("rt_dep_ts"))
+            trip_destination_arrival_planned = convert_time_from_epoch(last_meta.get("sched_arr") or last_meta.get("sched_arr_ts"))
+            trip_destination_arrival_real = convert_time_from_epoch(last_meta.get("rt_arr") or last_meta.get("rt_arr_ts"))
+
+            if not trip_origin_departure_planned:
+                trip_origin_departure_planned = convert_time_from_epoch(journey.get("sched_dep_ts"))
+            if not trip_origin_departure_real:
+                trip_origin_departure_real = convert_time_from_epoch(journey.get("rt_dep_ts"))
+            if not trip_destination_arrival_planned:
+                trip_destination_arrival_planned = convert_time_from_epoch(journey.get("sched_arr_ts"))
+            if not trip_destination_arrival_real:
+                trip_destination_arrival_real = convert_time_from_epoch(journey.get("rt_arr_ts"))
+
+            trip_payload = build_trip_payload(
+                journey=journey,
+                station_origin_id=trip_origin_id,
+                station_destination_id=trip_destination_id,
+                origin_departure_planned=trip_origin_departure_planned,
+                origin_departure_real=trip_origin_departure_real,
+                destination_arrival_planned=trip_destination_arrival_planned,
+                destination_arrival_real=trip_destination_arrival_real,
+                operator_id=operator_id,
+                category=category,
+                stopovers=stopovers,
+            )
+
+            trip_id = traewelling_client.create_trip(user, trip_payload)
+
+            line_name = str(trip_payload["lineName"])
+            checkin_payload = build_checkin_payload(
+                user=user,
+                journey_id=journey_id,
+                line_name=line_name,
+                start_station_id=station_origin_id,
+                destination_station_id=station_destination_id,
+                departure=convert_time_from_epoch(journey.get("sched_dep_ts")),
+                arrival=convert_time_from_epoch(journey.get("sched_arr_ts")),
+                trip_id=trip_id,
+            )
+
+            checkin_id = traewelling_client.create_checkin(user, checkin_payload)
+            store.mark_transferred(user.name, journey_id, trip_id, checkin_id)
+            imported += 1
+            logging.info("Imported user=%s journey_id=%s trip_id=%s checkin_id=%s", user.name, journey_id, trip_id, checkin_id)
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            logging.exception("Failed import user=%s journey_id=%s error=%s", user.name, journey_id, exc)
+
+    logging.info("Sync done user=%s imported=%s skipped=%s failed=%s", user.name, imported, skipped, failed)
+
+
+def run_loop(config: AppConfig, store: StateStore) -> None:
+    travelynx_client = TravelynxClient(timeout_seconds=config.request_timeout_seconds)
+    traewelling_client = TraewellingClient(
+        timeout_seconds=config.request_timeout_seconds,
+        retry_count=config.retry_count,
+        operators_url=config.operators_url,
+        operators_path=config.operators_path,
+    )
+
+    while True:
+        cycle_started = time.time()
+        for user in config.users:
+            try:
+                sync_one_user(user, store, travelynx_client, traewelling_client)
+            except Exception as exc:  # noqa: BLE001
+                logging.exception("Unexpected user sync failure user=%s error=%s", user.name, exc)
+
+        elapsed = time.time() - cycle_started
+        sleep_seconds = max(0, config.poll_interval_seconds - int(elapsed))
+        logging.info("Cycle complete. sleeping=%ss", sleep_seconds)
+        time.sleep(sleep_seconds)
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO"),
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+    config_path = os.getenv("CONFIG_PATH", DEFAULT_CONFIG_PATH)
+    state_db_path = os.getenv("STATE_DB_PATH", DEFAULT_STATE_DB_PATH)
+
+    if not os.path.exists(config_path):
+        raise FileNotFoundError(
+            f"Config file not found: {config_path}. Copy config/config.example.json to config/config.json"
+        )
+
+    config = load_config(config_path)
+    if not config.users:
+        raise ValueError("No users configured")
+
+    store = StateStore(state_db_path)
+    run_loop(config, store)
+
+
+if __name__ == "__main__":
+    main()

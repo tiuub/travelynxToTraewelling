@@ -1,0 +1,22 @@
+{
+  "poll_interval_seconds": 300,
+  "request_timeout_seconds": 20,
+  "retry_count": 3,
+  "start_date": "2024-01-01T00:00:00Z",
+  "traewelling": {
+    "operators_path": "operators.json",
+    "operators_url": "https://traewelling.de/api/v1/operators"
+  },
+  "users": [
+    {
+      "name": "alice",
+      "travelynx_username": "alice",
+      "travelynx_password": "super-secret",
+      "traewelling_token": "traewelling-api-token",
+      "start_date": "2024-05-01T00:00:00Z",
+      "default_operator_id": 1,
+      "checkin_visibility": 0,
+      "checkin_business": 0
+    }
+  ]
+}

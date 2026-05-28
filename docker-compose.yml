@@ -1,0 +1,11 @@
+services:
+  travelynx-traewelling-sync:
+    build: .
+    container_name: travelynx-traewelling-sync
+    restart: unless-stopped
+    environment:
+      CONFIG_PATH: /app/config/config.json
+      STATE_DB_PATH: /data/state.db
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/data
