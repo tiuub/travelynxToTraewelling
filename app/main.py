@@ -268,7 +268,6 @@ class TraewellingClient:
                     data=json.dumps(payload),
                     timeout=self.timeout_seconds,
                 )
-                logging.info(json.dumps(payload))
                 if 200 <= response.status_code < 300:
                     if response.text.strip():
                         return response.json()
@@ -581,7 +580,6 @@ def resolve_operator_id(
                 best_score,
             )
             return best_operator_id
-
     return default_operator_id
 
 
@@ -811,6 +809,41 @@ def should_import(history_item: Dict[str, Any], user: UserConfig) -> bool:
     return item_epoch >= user.start_date_epoch
 
 
+def extract_operator_name(journey: Dict[str, Any], history_item: Dict[str, Any]) -> Tuple[Optional[str], str]:
+    def first_operator_from_user_data(source: Any) -> Optional[str]:
+        if not isinstance(source, dict):
+            return None
+        user_data = source.get("user_data")
+        if not isinstance(user_data, dict):
+            return None
+        operators = user_data.get("operators")
+        if not isinstance(operators, list):
+            return None
+
+        for op in operators:
+            if isinstance(op, str) and op.strip():
+                return op.strip()
+        return None
+
+    journey_op = first_operator_from_user_data(journey)
+    if journey_op:
+        return journey_op, "journey.user_data.operators"
+
+    history_op = first_operator_from_user_data(history_item)
+    if history_op:
+        return history_op, "history.user_data.operators"
+
+    backend_name = str(journey.get("backend_name") or "").strip()
+    if backend_name:
+        return backend_name, "journey.backend_name"
+
+    history_backend_name = str(history_item.get("backend_name") or "").strip()
+    if history_backend_name:
+        return history_backend_name, "history.backend_name"
+
+    return None, "none"
+
+
 def sync_one_user(
     user: UserConfig,
     store: StateStore,
@@ -894,12 +927,8 @@ def sync_one_user(
             if not trip_origin_id or not trip_destination_id:
                 raise ValueError("Could not resolve full-route origin or destination station ID")
 
-            operator_name: Optional[str] = None
-            user_data = journey.get("user_data")
-            if isinstance(user_data, dict) and isinstance(user_data.get("operators"), list) and user_data["operators"]:
-                op = user_data["operators"][0]
-                if isinstance(op, str):
-                    operator_name = op
+            operator_name, operator_source = extract_operator_name(journey, item)
+            logging.info("Operator source for user=%s journey_id=%s source=%s name=%s", user.name, journey_id, operator_source, operator_name)
 
             operator_id = resolve_operator_id(operator_name, operators, user.default_operator_id)
             if operator_id is None:
