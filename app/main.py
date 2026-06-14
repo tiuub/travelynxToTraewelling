@@ -628,6 +628,34 @@ def get_stop_meta(route_stop: Any) -> Dict[str, Any]:
     return {}
 
 
+def get_journey_final_arrival_epoch(journey: Dict[str, Any]) -> Optional[int]:
+    route = journey.get("route") or []
+    last_stop = route[-1] if route else None
+    last_meta = get_stop_meta(last_stop)
+
+    # Prefer realtime final arrival when available, otherwise planned arrival.
+    candidates = [
+        last_meta.get("rt_arr"),
+        last_meta.get("rt_arr_ts"),
+        last_meta.get("sched_arr"),
+        last_meta.get("sched_arr_ts"),
+        journey.get("rt_arr_ts"),
+        journey.get("rt_arr"),
+        journey.get("sched_arr_ts"),
+        journey.get("sched_arr"),
+    ]
+
+    for value in candidates:
+        if value in (None, 0, "0", "0.0", "0.000000"):
+            continue
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            continue
+
+    return None
+
+
 def resolve_station_id(
     store: StateStore,
     traewelling_client: TraewellingClient,
@@ -881,6 +909,27 @@ def sync_one_user(
 
         try:
             journey = travelynx_client.get_journey(user, journey_id)
+
+            final_arrival_epoch = get_journey_final_arrival_epoch(journey)
+            now_epoch = int(time.time())
+            if final_arrival_epoch is None:
+                skipped += 1
+                logging.info(
+                    "Skipped user=%s journey_id=%s reason=missing_final_arrival_timestamp",
+                    user.name,
+                    journey_id,
+                )
+                continue
+            if final_arrival_epoch > now_epoch:
+                skipped += 1
+                logging.info(
+                    "Skipped user=%s journey_id=%s reason=trip_not_finished final_arrival_epoch=%s now_epoch=%s",
+                    user.name,
+                    journey_id,
+                    final_arrival_epoch,
+                    now_epoch,
+                )
+                continue
 
             from_eva = journey.get("from_eva")
             to_eva = journey.get("to_eva")
