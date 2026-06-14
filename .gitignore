@@ -8,3 +8,6 @@ __pycache__/
 .vscode/
 logs/
 config/config.json
+/.idea
+/data
+temp.py

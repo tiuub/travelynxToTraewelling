@@ -309,6 +309,8 @@ class TraewellingClient:
     def create_checkin(self, user: UserConfig, payload: Dict[str, Any]) -> Optional[int]:
         response = self._post_with_retry(user, "trains/checkin", payload)
 
+        if isinstance(response.get("data"), dict) and isinstance(response["data"].get("status"), dict) and isinstance(response["data"]["status"].get("id"), int):
+            return response["data"]["status"]["id"]
         if isinstance(response.get("data"), dict) and isinstance(response["data"].get("id"), int):
             return response["data"]["id"]
         if isinstance(response.get("id"), int):
@@ -665,7 +667,12 @@ def build_trip_payload(
     line_no = str(journey.get("no") or "").strip()
     train_type = str(journey.get("type") or "").strip()
     line = str(journey.get("line") or "").strip()
-    line_name = f"{line}" if line else f"{train_type} {line_no}".strip() if train_type or line_no else "Unknown"
+    if line and line.isdigit() and train_type:
+        line_name = f"{train_type} {line}"
+    elif line:
+        line_name = line
+    else:
+        line_name = f"{train_type} {line_no}".strip() if train_type or line_no else "Unknown"
 
     return {
         "lineName": line_name,
