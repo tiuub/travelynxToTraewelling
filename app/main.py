@@ -24,6 +24,8 @@ CATEGORIES = {
     "suburban": ["S"],
 }
 
+MISSING_TIME_REPAIR_SECONDS = 5
+
 
 @dataclass
 class UserConfig:
@@ -628,6 +630,84 @@ def get_stop_meta(route_stop: Any) -> Dict[str, Any]:
     return {}
 
 
+def _parse_epoch_value(value: Any) -> Optional[int]:
+    if value in (None, 0, "0", "0.0", "0.000000"):
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _get_route_time(meta: Dict[str, Any], keys: List[str]) -> Optional[int]:
+    candidates = [meta.get(key) for key in keys]
+    for value in candidates:
+        parsed = _parse_epoch_value(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def build_route_times(route: List[Any], journey: Dict[str, Any]) -> Optional[List[Dict[str, Optional[int]]]]:
+    if len(route) < 2:
+        return None
+
+    result: List[Dict[str, Optional[int]]] = []
+
+    for idx, stop in enumerate(route):
+        meta = get_stop_meta(stop)
+        arr_real = _get_route_time(meta, ["ret_arr", "ret_arr_ts", "rt_arr", "rt_arr_ts"])
+        arr_planned = _get_route_time(meta, ["sched_arr", "sched_arr_ts"])
+        dep_real = _get_route_time(meta, ["ret_dep", "ret_dep_ts", "rt_dep", "rt_dep_ts"])
+        dep_planned = _get_route_time(meta, ["sched_dep", "sched_dep_ts"])
+
+        arr_effective = arr_real if arr_real is not None else arr_planned
+        dep_effective = dep_real if dep_real is not None else dep_planned
+
+        if idx == 0:
+            if dep_effective is None:
+                dep_real = _parse_epoch_value(journey.get("rt_dep")) or _parse_epoch_value(journey.get("rt_dep_ts"))
+                dep_planned = _parse_epoch_value(journey.get("sched_dep")) or _parse_epoch_value(journey.get("sched_dep_ts"))
+                dep_effective = dep_real if dep_real is not None else dep_planned
+            if dep_effective is None:
+                return None
+        elif idx == len(route) - 1:
+            if arr_effective is None:
+                arr_real = _parse_epoch_value(journey.get("rt_arr")) or _parse_epoch_value(journey.get("rt_arr_ts"))
+                arr_planned = _parse_epoch_value(journey.get("sched_arr")) or _parse_epoch_value(journey.get("sched_arr_ts"))
+                arr_effective = arr_real if arr_real is not None else arr_planned
+            if arr_effective is None:
+                return None
+        else:
+            if arr_effective is None and dep_effective is None:
+                return None
+            if arr_effective is None and dep_effective is not None:
+                repaired = dep_effective + MISSING_TIME_REPAIR_SECONDS
+                arr_effective = repaired
+                if arr_real is None:
+                    arr_real = repaired
+                if arr_planned is None:
+                    arr_planned = repaired
+            if dep_effective is None and arr_effective is not None:
+                repaired = arr_effective + MISSING_TIME_REPAIR_SECONDS
+                dep_effective = repaired
+                if dep_real is None:
+                    dep_real = repaired
+                if dep_planned is None:
+                    dep_planned = repaired
+
+        result.append(
+            {
+                "arrival_planned": arr_planned,
+                "arrival_real": arr_real,
+                "departure_planned": dep_planned,
+                "departure_real": dep_real,
+            }
+        )
+
+    return result
+
+
 def get_journey_final_arrival_epoch(journey: Dict[str, Any]) -> Optional[int]:
     route = journey.get("route") or []
     last_stop = route[-1] if route else None
@@ -790,6 +870,7 @@ def build_stopovers(
     store: StateStore,
     traewelling_client: TraewellingClient,
     user: UserConfig,
+    route_times: Optional[List[Dict[str, Optional[int]]]] = None,
 ) -> List[Dict[str, Any]]:
     route = journey.get("route") or []
     stopover_payload: List[Dict[str, Any]] = []
@@ -815,13 +896,14 @@ def build_stopovers(
             continue
 
         meta = get_stop_meta(stop)
+        timing = route_times[idx] if route_times and idx < len(route_times) else {}
         stopover_payload.append(
             {
                 "stationId": station_id,
-                "arrival": convert_time_from_epoch(meta.get("sched_arr") or meta.get("sched_arr_ts")),
-                "arrivalReal": convert_time_from_epoch(meta.get("rt_arr") or meta.get("rt_arr_ts")),
-                "departure": convert_time_from_epoch(meta.get("sched_dep") or meta.get("sched_dep_ts")),
-                "departureReal": convert_time_from_epoch(meta.get("rt_dep") or meta.get("rt_dep_ts")),
+                "arrival": convert_time_from_epoch(timing.get("arrival_planned") or meta.get("sched_arr") or meta.get("sched_arr_ts")),
+                "arrivalReal": convert_time_from_epoch(timing.get("arrival_real") or meta.get("rt_arr") or meta.get("rt_arr_ts")),
+                "departure": convert_time_from_epoch(timing.get("departure_planned") or meta.get("sched_dep") or meta.get("sched_dep_ts")),
+                "departureReal": convert_time_from_epoch(timing.get("departure_real") or meta.get("rt_dep") or meta.get("rt_dep_ts")),
             }
         )
 
@@ -957,6 +1039,16 @@ def sync_one_user(
             if len(route) < 2:
                 raise ValueError("Journey route is too short")
 
+            route_times = build_route_times(route, journey)
+            if route_times is None:
+                skipped += 1
+                logging.info(
+                    "Skipped user=%s journey_id=%s reason=missing_route_times",
+                    user.name,
+                    journey_id,
+                )
+                continue
+
             first_stop = route[0]
             last_stop = route[-1]
             if not isinstance(first_stop, list) or len(first_stop) < 2:
@@ -991,7 +1083,7 @@ def sync_one_user(
                 raise ValueError("Could not resolve operatorId and no default_operator_id configured")
 
             category = determine_category(str(journey.get("type") or ""))
-            stopovers = build_stopovers(journey, store, traewelling_client, user)
+            stopovers = build_stopovers(journey, store, traewelling_client, user, route_times)
 
             first_meta = get_stop_meta(first_stop)
             last_meta = get_stop_meta(last_stop)
@@ -999,6 +1091,17 @@ def sync_one_user(
             trip_origin_departure_real = convert_time_from_epoch(first_meta.get("rt_dep") or first_meta.get("rt_dep_ts"))
             trip_destination_arrival_planned = convert_time_from_epoch(last_meta.get("sched_arr") or last_meta.get("sched_arr_ts"))
             trip_destination_arrival_real = convert_time_from_epoch(last_meta.get("rt_arr") or last_meta.get("rt_arr_ts"))
+
+            first_timing = route_times[0]
+            last_timing = route_times[-1]
+            if not trip_origin_departure_planned:
+                trip_origin_departure_planned = convert_time_from_epoch(first_timing.get("departure_planned"))
+            if not trip_origin_departure_real:
+                trip_origin_departure_real = convert_time_from_epoch(first_timing.get("departure_real"))
+            if not trip_destination_arrival_planned:
+                trip_destination_arrival_planned = convert_time_from_epoch(last_timing.get("arrival_planned"))
+            if not trip_destination_arrival_real:
+                trip_destination_arrival_real = convert_time_from_epoch(last_timing.get("arrival_real"))
 
             if not trip_origin_departure_planned:
                 trip_origin_departure_planned = convert_time_from_epoch(journey.get("sched_dep_ts"))
