@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import time
+from binascii import Error as BinasciiError
 from base64 import urlsafe_b64decode
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -131,9 +132,15 @@ class TravelynxClient:
         self._sessions: Dict[str, requests.Session] = {}
 
     def _extract_csrf_token(self, html: str) -> Optional[str]:
-        match = re.search(r'name=["\']csrf_token["\']\s+value=["\']([^"\']+)["\']', html)
-        if match:
-            return match.group(1)
+        # Attribute order can vary, so support both "name ... value" and "value ... name".
+        patterns = (
+            r'name=["\']csrf_token["\'][^>]*value=["\']([^"\']+)["\']',
+            r'value=["\']([^"\']+)["\'][^>]*name=["\']csrf_token["\']',
+        )
+        for pattern in patterns:
+            match = re.search(pattern, html, flags=re.IGNORECASE)
+            if match:
+                return match.group(1)
         return None
 
     def _extract_csrf_from_mojolicious_cookie(self, session: requests.Session) -> Optional[str]:
@@ -152,10 +159,39 @@ class TravelynxClient:
             token = maybe_json.get("csrf_token")
             if isinstance(token, str) and token:
                 return token
-        except Exception:  # noqa: BLE001
+        except (BinasciiError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
         return None
+
+    def _build_login_payload(self, session: requests.Session, user: UserConfig, login_html: str) -> Dict[str, str]:
+        csrf_token = self._extract_csrf_token(login_html)
+        if not csrf_token:
+            csrf_token = self._extract_csrf_from_mojolicious_cookie(session)
+        if not csrf_token:
+            raise RuntimeError("Travelynx login failed: csrf token missing on login page")
+
+        return {
+            "user": user.travelynx_username,
+            "password": user.travelynx_password,
+            "action": "login",
+            "csrf_token": csrf_token,
+        }
+
+    def _submit_login(self, session: requests.Session, user: UserConfig) -> requests.Response:
+        login_url = f"{self.BASE_URL}/login"
+        login_page = session.get(login_url, timeout=self.timeout_seconds)
+        login_page.raise_for_status()
+        payload = self._build_login_payload(session, user, login_page.text)
+        return session.post(
+            login_url,
+            data=payload,
+            headers={
+                "Origin": self.BASE_URL,
+                "Referer": login_url,
+            },
+            timeout=self.timeout_seconds,
+        )
 
     def _is_authenticated_session(self, session: requests.Session) -> bool:
         probe = session.get(f"{self.BASE_URL}/history.json", timeout=self.timeout_seconds)
@@ -173,26 +209,10 @@ class TravelynxClient:
         session = requests.Session()
         session.headers.update({"User-Agent": "travelynx-to-traewelling-sync/1.0"})
 
-        login_page = session.get(f"{self.BASE_URL}/login", timeout=self.timeout_seconds)
-        login_page.raise_for_status()
-
-        csrf_token = self._extract_csrf_token(login_page.text)
-        if not csrf_token:
-            csrf_token = self._extract_csrf_from_mojolicious_cookie(session)
-
-        payload = {
-            "user": user.travelynx_username,
-            "password": user.travelynx_password,
-            "action": "login",
-        }
-        if csrf_token:
-            payload["csrf_token"] = csrf_token
-
-        login_response = session.post(
-            f"{self.BASE_URL}/login",
-            data=payload,
-            timeout=self.timeout_seconds,
-        )
+        login_response = self._submit_login(session, user)
+        if login_response.status_code == 400:
+            # Retry once with a freshly fetched login form/token if the first token was stale.
+            login_response = self._submit_login(session, user)
         login_response.raise_for_status()
 
         if not self._is_authenticated_session(session):
