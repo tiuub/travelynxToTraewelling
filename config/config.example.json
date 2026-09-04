@@ -13,6 +13,7 @@
       "travelynx_username": "alice",
       "travelynx_password": "super-secret",
       "traewelling_token": "traewelling-api-token",
+      "active": true,
       "start_date": "2024-05-01T00:00:00Z",
       "default_operator_id": 1,
       "checkin_visibility": 0,

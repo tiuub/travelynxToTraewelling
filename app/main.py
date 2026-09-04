@@ -33,6 +33,7 @@ class UserConfig:
     travelynx_username: str
     travelynx_password: str
     traewelling_token: str
+    active: bool
     start_date_epoch: Optional[int]
     default_operator_id: Optional[int]
     checkin_visibility: int
@@ -243,6 +244,7 @@ class TravelynxClient:
 
 class TraewellingClient:
     BASE_URL = "https://traewelling.de/api/v1"
+    USER_AGENT = "travelynxToTraewelling/1.0 (https://github.com/tiuub/travelynxToTraewelling; tiuub.de)"
 
     def __init__(self, timeout_seconds: int, retry_count: int, operators_url: str, operators_path: str) -> None:
         self.timeout_seconds = timeout_seconds
@@ -256,6 +258,7 @@ class TraewellingClient:
             "Authorization": f"Bearer {user.traewelling_token}",
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "User-Agent": self.USER_AGENT,
         }
 
     def _post_with_retry(self, user: UserConfig, endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -848,6 +851,7 @@ def load_config(config_path: str) -> AppConfig:
                 travelynx_username=user["travelynx_username"],
                 travelynx_password=user["travelynx_password"],
                 traewelling_token=user["traewelling_token"],
+                active=user.get("active", True),
                 start_date_epoch=user_start_epoch if user_start_epoch is not None else global_start_epoch,
                 default_operator_id=user.get("default_operator_id"),
                 checkin_visibility=int(user.get("checkin_visibility", 0)),
@@ -1162,6 +1166,9 @@ def run_loop(config: AppConfig, store: StateStore) -> None:
     while True:
         cycle_started = time.time()
         for user in config.users:
+            if not user.active:
+                logging.info("Skipping inactive user=%s", user.name)
+                continue
             try:
                 sync_one_user(user, store, travelynx_client, traewelling_client)
             except Exception as exc:  # noqa: BLE001
