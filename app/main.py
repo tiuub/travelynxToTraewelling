@@ -566,6 +566,45 @@ class TraewellingClient:
             key=lambda pair: (0 if self._candidate_has_ril100(pair[1]) else 1, pair[0]),
         )[1]
 
+    def _pick_parent_station_match(
+        self,
+        candidates: List[Dict[str, Any]],
+        station_name: str,
+        latitude: float,
+        longitude: float,
+        max_distance_km: float = 1.5,
+    ) -> Optional[Dict[str, Any]]:
+        # Last resort for stations such as "Berlin Hbf (S-Bahn)" that have their own EVA
+        # but are not modelled as a separate station in Träwelling: fall back to the
+        # nearby "parent" station (e.g. "Berlin Hbf"), preferring RIL100 stations whose
+        # name is contained in (or contains) the requested name, then the closest one.
+        def normalize(value: str) -> str:
+            return re.sub(r"[^a-z0-9]+", "", value.casefold())
+
+        needle = normalize(station_name)
+        if not needle:
+            return None
+
+        nearby: List[Tuple[int, float, Dict[str, Any]]] = []
+        for candidate in candidates:
+            candidate_name = normalize(str(candidate.get("name") or ""))
+            if not candidate_name:
+                continue
+            if not (candidate_name in needle or needle in candidate_name):
+                continue
+            lat = _to_float(candidate.get("latitude"))
+            lon = _to_float(candidate.get("longitude"))
+            if lat is None or lon is None:
+                continue
+            distance = self._distance_km(latitude, longitude, lat, lon)
+            if distance <= max_distance_km:
+                has_ril100 = 0 if self._candidate_has_ril100(candidate) else 1
+                nearby.append((has_ril100, distance, candidate))
+
+        if not nearby:
+            return None
+        return min(nearby, key=lambda item: (item[0], item[1]))[2]
+
     def get_station_by_name(
         self,
         user: UserConfig,
@@ -592,6 +631,7 @@ class TraewellingClient:
 
             # A station is only trusted when its EVA matches; otherwise search the
             # geographic neighbourhood reported by travelynx and match by EVA there.
+            bbox_candidates: List[Dict[str, Any]] = []
             if best_candidate is None and latitude is not None and longitude is not None:
                 bbox_candidates = self._search_stations_by_bbox(user, latitude, longitude)
                 best_candidate = self._pick_eva_match(bbox_candidates, query, eva)
@@ -607,6 +647,19 @@ class TraewellingClient:
                         longitude,
                     )
                     source = "geo_name"
+
+                # Some EVAs (e.g. the suburban-only EVA of a larger station, such as
+                # "Berlin Hbf (S-Bahn)") have no matching station in Träwelling at all.
+                # Fall back to the nearest station whose name overlaps, such as the
+                # parent "Berlin Hbf".
+                if best_candidate is None:
+                    best_candidate = self._pick_parent_station_match(
+                        bbox_candidates or candidates,
+                        query,
+                        latitude,
+                        longitude,
+                    )
+                    source = "parent_station"
 
             if best_candidate is None:
                 logging.warning(
