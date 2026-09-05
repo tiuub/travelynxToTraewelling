@@ -24,8 +24,10 @@ Copy [config/config.example.json](config/config.example.json) to `config/config.
 
 Operator source:
 
-- The service first reads operators from `config/operators.json` (or `traewelling.operators_path` in config).
-- If the local file is missing or invalid, it falls back to `traewelling.operators_url`.
+- Operators are resolved on demand via the Träwelling operators API (`traewelling.operators_url`), using its `query=` name filter.
+- Results are cached in memory for `traewelling.operators_cache_ttl_seconds` (default: `86400`, i.e. one day).
+- If the query finds nothing, the service falls back to `config/operators.json` (or `traewelling.operators_path`), then to the full operator list, and finally to `default_operator_id` from the user config.
+- `default_operator_id` may be an operator UUID (preferred) or a numeric legacy ID.
 
 Environment variables:
 
@@ -40,6 +42,9 @@ docker compose up -d --build
 
 ## Notes
 
-- The service tries to resolve operators from local `operators.json` first, then from Tr\u00e4welling operators API, and finally falls back to `default_operator_id` from user config.
-- If a station cannot be resolved from EVA/IBNR, that journey is skipped and retried in the next loop.
+- Operators are resolved by name against the Träwelling operators API and cached for a day; the resolved value is the operator UUID.
+- Stations are resolved by name and then verified against the EVA/IBNR from travelynx. Träwelling's `identifier_provider=ibnr` lookup is no longer functional, and the EVA is instead matched against the station's `identifiers` (e.g. `de:16073:8010309`).
+- If no name result carries the expected EVA, the service searches the bounding box around the coordinates reported by travelynx and matches by EVA there.
+- Stations that Träwelling stores without any EVA are matched by exact name within 1 km of the travelynx position.
+- If a station cannot be resolved, that journey is skipped and retried in the next loop.
 - If creating the trip succeeds but check-in fails, the service keeps retrying in future cycles until check-in succeeds.

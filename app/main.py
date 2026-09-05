@@ -37,7 +37,7 @@ class UserConfig:
     traewelling_token: str
     active: bool
     start_date_epoch: Optional[int]
-    default_operator_id: Optional[int]
+    default_operator_id: Optional[Any]
     checkin_visibility: int
     checkin_business: int
 
@@ -50,6 +50,7 @@ class AppConfig:
     users: List[UserConfig]
     operators_url: str
     operators_path: str
+    operators_cache_ttl_seconds: int
 
 
 class StateStore:
@@ -267,12 +268,22 @@ class TraewellingClient:
     BASE_URL = "https://traewelling.de/api/v1"
     USER_AGENT = "travelynxToTraewelling/1.0 (https://github.com/tiuub/travelynxToTraewelling; tiuub.de)"
 
-    def __init__(self, timeout_seconds: int, retry_count: int, operators_url: str, operators_path: str) -> None:
+    def __init__(
+        self,
+        timeout_seconds: int,
+        retry_count: int,
+        operators_url: str,
+        operators_path: str,
+        operators_cache_ttl_seconds: int = 86400,
+    ) -> None:
         self.timeout_seconds = timeout_seconds
         self.retry_count = retry_count
         self.operators_url = operators_url
         self.operators_path = operators_path
+        self.operators_cache_ttl_seconds = operators_cache_ttl_seconds
         self._operators_cache: Optional[List[Dict[str, Any]]] = None
+        self._operators_cache_time: float = 0.0
+        self._operator_query_cache: Dict[str, Tuple[List[Dict[str, Any]], float]] = {}
 
     def _headers(self, user: UserConfig) -> Dict[str, str]:
         return {
@@ -287,6 +298,7 @@ class TraewellingClient:
         last_error: Optional[Exception] = None
 
         for attempt in range(1, self.retry_count + 1):
+            fatal = False
             try:
                 response = requests.post(
                     url,
@@ -308,9 +320,16 @@ class TraewellingClient:
                     response.text[:500],
                 )
                 last_error = RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+
+                # 4xx responses (except rate limiting) are deterministic; retrying is pointless.
+                if 400 <= response.status_code < 500 and response.status_code != 429:
+                    fatal = True
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
                 logging.warning("POST %s failed for user=%s attempt=%s error=%s", endpoint, user.name, attempt, exc)
+
+            if fatal:
+                break
 
             time.sleep(min(2 * attempt, 10))
 
@@ -615,9 +634,24 @@ class TraewellingClient:
 
     def get_operators(self, user: UserConfig) -> List[Dict[str, Any]]:
         if self._operators_cache is not None:
-            return self._operators_cache
+            age_seconds = time.time() - self._operators_cache_time
+            if age_seconds < self.operators_cache_ttl_seconds:
+                logging.debug(
+                    "Using cached operators count=%s age=%ss ttl=%ss",
+                    len(self._operators_cache),
+                    int(age_seconds),
+                    self.operators_cache_ttl_seconds,
+                )
+                return self._operators_cache
+
+            logging.info(
+                "Operators cache expired age=%ss ttl=%ss, refreshing",
+                int(age_seconds),
+                self.operators_cache_ttl_seconds,
+            )
 
         if os.path.exists(self.operators_path):
+            logging.info("Loading operators from file path=%s", self.operators_path)
             try:
                 with open(self.operators_path, "r", encoding="utf-8") as f:
                     payload = json.load(f)
@@ -628,34 +662,134 @@ class TraewellingClient:
                 else:
                     self._operators_cache = []
 
+                self._operators_cache_time = time.time()
                 logging.info(
-                    "Loaded operators from file path=%s count=%s",
+                    "Loaded operators from file path=%s count=%s cached_for=%ss",
                     self.operators_path,
                     len(self._operators_cache),
+                    self.operators_cache_ttl_seconds,
                 )
                 return self._operators_cache
             except Exception as exc:  # noqa: BLE001
                 logging.warning("Could not read operators file path=%s error=%s", self.operators_path, exc)
 
+        operators: List[Dict[str, Any]] = []
+        url: Optional[str] = self.operators_url
+        started = time.time()
+        pages = 0
+        logging.info("Fetching operators from API url=%s (this may take a moment)", self.operators_url)
         try:
-            response = requests.get(
-                self.operators_url,
-                headers=self._headers(user),
-                timeout=self.timeout_seconds,
+            # The operators endpoint is cursor paginated (25 per page), so follow links.next.
+            while url:
+                response = requests.get(
+                    url,
+                    headers=self._headers(user),
+                    timeout=self.timeout_seconds,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                    operators.extend(payload["data"])
+                    next_url = (payload.get("links") or {}).get("next")
+                    url = next_url if isinstance(next_url, str) and next_url else None
+                elif isinstance(payload, list):
+                    operators.extend(payload)
+                    url = None
+                else:
+                    url = None
+
+                pages += 1
+                if pages % 20 == 0:
+                    logging.info("Fetching operators progress pages=%s count=%s", pages, len(operators))
+
+            self._operators_cache = operators
+            self._operators_cache_time = time.time()
+            logging.info(
+                "Fetched operators from API count=%s pages=%s duration=%.1fs cached_for=%ss",
+                len(operators),
+                pages,
+                time.time() - started,
+                self.operators_cache_ttl_seconds,
             )
-            response.raise_for_status()
-            payload = response.json()
-            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
-                self._operators_cache = payload["data"]
-            elif isinstance(payload, list):
-                self._operators_cache = payload
-            else:
-                self._operators_cache = []
         except Exception as exc:  # noqa: BLE001
             logging.warning("Could not load operators list: %s", exc)
-            self._operators_cache = []
+            self._operators_cache = operators
+            self._operators_cache_time = time.time()
 
         return self._operators_cache
+
+    def search_operators(self, user: UserConfig, operator_name: str) -> List[Dict[str, Any]]:
+        query = operator_name.strip()
+        if len(query) < 2:
+            return []
+
+        cache_key = query.casefold()
+        cached = self._operator_query_cache.get(cache_key)
+        if cached is not None:
+            cached_results, cached_at = cached
+            if time.time() - cached_at < self.operators_cache_ttl_seconds:
+                logging.debug("Using cached operator query query=%s count=%s", query, len(cached_results))
+                return cached_results
+
+        results: List[Dict[str, Any]] = []
+        url: Optional[str] = self.operators_url
+        params: Optional[Dict[str, Any]] = {"query": query}
+        started = time.time()
+        logging.info("Operator lookup start query=%s", query)
+        try:
+            while url:
+                response = requests.get(
+                    url,
+                    headers=self._headers(user),
+                    params=params,
+                    timeout=self.timeout_seconds,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                    results.extend(payload["data"])
+                    next_url = (payload.get("links") or {}).get("next")
+                    url = next_url if isinstance(next_url, str) and next_url else None
+                    # The cursor URL already carries the query parameter.
+                    params = None
+                elif isinstance(payload, list):
+                    results.extend(payload)
+                    url = None
+                else:
+                    url = None
+
+            self._operator_query_cache[cache_key] = (results, time.time())
+            logging.info(
+                "Operator lookup done query=%s count=%s duration=%.1fs cached_for=%ss",
+                query,
+                len(results),
+                time.time() - started,
+                self.operators_cache_ttl_seconds,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Operator lookup failed query=%s error=%s", query, exc)
+            return []
+
+        return results
+
+    def resolve_operator(
+        self,
+        user: UserConfig,
+        operator_name: Optional[str],
+        default_operator_id: Optional[Any],
+    ) -> Optional[str]:
+        # Prefer a targeted server-side query; only fall back to the (expensive)
+        # full operator list when the API query yields nothing usable.
+        if operator_name:
+            matched = resolve_operator_id(operator_name, self.search_operators(user, operator_name), None)
+            if matched is not None:
+                return matched
+
+            matched = resolve_operator_id(operator_name, self.get_operators(user), None)
+            if matched is not None:
+                return matched
+
+        return str(default_operator_id) if default_operator_id is not None else None
 
 
 def parse_iso_datetime_to_epoch(value: Optional[str]) -> Optional[int]:
@@ -691,8 +825,18 @@ def determine_category(train_type: str) -> str:
 def resolve_operator_id(
     operator_name: Optional[str],
     operators: List[Dict[str, Any]],
-    default_operator_id: Optional[int],
-) -> Optional[int]:
+    default_operator_id: Optional[Any],
+) -> Optional[str]:
+    def operator_reference(operator: Dict[str, Any]) -> Optional[str]:
+        # The API prefers the stable UUID; the numeric "id" is a deprecated legacy id.
+        uuid_value = operator.get("uuid")
+        if isinstance(uuid_value, str) and uuid_value.strip():
+            return uuid_value.strip()
+        legacy_id = operator.get("id")
+        if isinstance(legacy_id, int):
+            return str(legacy_id)
+        return None
+
     if operator_name:
         def normalize(value: str) -> str:
             return re.sub(r"[^a-z0-9]+", "", value.casefold())
@@ -701,12 +845,12 @@ def resolve_operator_id(
         needle = needle_raw.casefold()
         needle_norm = normalize(needle_raw)
 
-        best_operator_id: Optional[int] = None
+        best_operator_id: Optional[str] = None
         best_score = -1
 
         for operator in operators:
-            maybe_id = operator.get("id")
-            if not isinstance(maybe_id, int):
+            maybe_id = operator_reference(operator)
+            if maybe_id is None:
                 continue
 
             name_raw = str(operator.get("name") or "").strip()
@@ -771,7 +915,7 @@ def resolve_operator_id(
                 best_score,
             )
             return best_operator_id
-    return default_operator_id
+    return str(default_operator_id) if default_operator_id is not None else None
 
 
 def find_route_indices(journey: Dict[str, Any]) -> Tuple[int, int]:
@@ -984,7 +1128,7 @@ def build_trip_payload(
     origin_departure_real: Optional[str],
     destination_arrival_planned: Optional[str],
     destination_arrival_real: Optional[str],
-    operator_id: Optional[int],
+    operator_id: Optional[str],
     category: str,
     stopovers: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
@@ -1079,6 +1223,9 @@ def load_config(config_path: str) -> AppConfig:
         users=users,
         operators_url=raw.get("traewelling", {}).get("operators_url", "https://traewelling.de/api/v1/operators"),
         operators_path=operators_path,
+        operators_cache_ttl_seconds=int(
+            raw.get("traewelling", {}).get("operators_cache_ttl_seconds", 86400)
+        ),
     )
 
 
@@ -1195,7 +1342,6 @@ def sync_one_user(
 ) -> None:
     logging.info("Sync start user=%s", user.name)
     history = travelynx_client.get_history(user)
-    operators = traewelling_client.get_operators(user)
 
     imported = 0
     skipped = 0
@@ -1323,7 +1469,7 @@ def sync_one_user(
             operator_name, operator_source = extract_operator_name(journey, item)
             logging.info("Operator source for user=%s journey_id=%s source=%s name=%s", user.name, journey_id, operator_source, operator_name)
 
-            operator_id = resolve_operator_id(operator_name, operators, user.default_operator_id)
+            operator_id = traewelling_client.resolve_operator(user, operator_name, user.default_operator_id)
             if operator_id is None:
                 raise ValueError("Could not resolve operatorId and no default_operator_id configured")
 
@@ -1402,6 +1548,7 @@ def run_loop(config: AppConfig, store: StateStore) -> None:
         retry_count=config.retry_count,
         operators_url=config.operators_url,
         operators_path=config.operators_path,
+        operators_cache_ttl_seconds=config.operators_cache_ttl_seconds,
     )
 
     while True:
