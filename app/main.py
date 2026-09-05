@@ -8,6 +8,7 @@ from binascii import Error as BinasciiError
 from base64 import urlsafe_b64decode
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from math import atan2, cos, radians, sin, sqrt
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
@@ -342,40 +343,43 @@ class TraewellingClient:
             return response["id"]
         return None
 
-    def get_station_by_eva(self, user: UserConfig, eva: int) -> Optional[str]:
-        url = f"{self.BASE_URL}/stations"
-        params = {
-            "identifier_provider": "ibnr",
-            "identifier": str(eva),
-        }
-        response = requests.get(
-            url,
-            headers=self._headers(user),
-            params=params,
-            timeout=self.timeout_seconds,
-        )
-        if response.status_code >= 400:
-            logging.warning("Station lookup failed eva=%s status=%s", eva, response.status_code)
-            return None
+    @staticmethod
+    def _candidate_matches_eva(candidate: Dict[str, Any], eva: Optional[int]) -> bool:
+        if eva is None:
+            return False
 
-        payload = response.json()
-        if isinstance(payload, dict) and isinstance(payload.get("data"), list):
-            data = payload["data"]
-        elif isinstance(payload, list):
-            data = payload
-        else:
-            return None
+        eva_text = str(eva)
+        if str(candidate.get("ibnr") or "") == eva_text:
+            return True
 
-        if not data:
-            return None
+        # Träwelling no longer exposes IBNR/EVA as a top-level field for every station,
+        # but it is still embedded in ifopt/motis identifiers such as "de:16073:8010309".
+        for identifier in candidate.get("identifiers", []) or []:
+            identifier_value = str(identifier.get("identifier") or "")
+            if not identifier_value:
+                continue
+            if identifier_value == eva_text:
+                return True
+            if eva_text in re.split(r"[^0-9]+", identifier_value):
+                return True
 
-        item = data[0]
-        station_id = item.get("id")
-        if station_id is None:
-            return None
-        return str(station_id)
+        return False
 
-    def _score_station_candidate(self, candidate: Dict[str, Any], station_name: str) -> int:
+    @staticmethod
+    def _candidate_has_ril100(candidate: Dict[str, Any]) -> bool:
+        if candidate.get("rilIdentifier"):
+            return True
+        for identifier in candidate.get("identifiers", []) or []:
+            if str(identifier.get("type") or "") == "de_db_ril100" and identifier.get("identifier"):
+                return True
+        return False
+
+    def _score_station_candidate(
+        self,
+        candidate: Dict[str, Any],
+        station_name: str,
+        eva: Optional[int] = None,
+    ) -> int:
         def normalize(value: str) -> str:
             return re.sub(r"[^a-z0-9]+", "", value.casefold())
 
@@ -384,6 +388,14 @@ class TraewellingClient:
         normalized_candidate_name = normalize(candidate_name)
 
         score = 0
+
+        # An EVA/IBNR match is by far the strongest signal, a RIL100 identifier marks
+        # "real" DB stations and is used as the secondary criterion.
+        if self._candidate_matches_eva(candidate, eva):
+            score += 1000
+        if self._candidate_has_ril100(candidate):
+            score += 200
+
         if normalized_candidate_name == needle:
             score += 100
         elif normalized_candidate_name.startswith(needle) or needle.startswith(normalized_candidate_name):
@@ -391,20 +403,9 @@ class TraewellingClient:
         elif needle and needle in normalized_candidate_name:
             score += 40
 
-        if candidate.get("rilIdentifier"):
-            score += 30
-        if candidate.get("ibnr"):
-            score += 25
-
         for identifier in candidate.get("identifiers", []) or []:
-            identifier_type = str(identifier.get("type") or "")
             identifier_name = str(identifier.get("name") or "")
             normalized_identifier_name = normalize(identifier_name)
-
-            if identifier_type == "de_db_ibnr":
-                score += 40
-            elif identifier_type == "de_db_ril100":
-                score += 35
 
             if normalized_identifier_name == needle:
                 score += 20
@@ -413,37 +414,200 @@ class TraewellingClient:
 
         return score
 
-    def get_station_by_name(self, user: UserConfig, station_name: str) -> Optional[str]:
+    def _search_stations_by_name(self, user: UserConfig, query: str) -> List[Dict[str, Any]]:
+        candidates: List[Dict[str, Any]] = []
+
+        try:
+            response = requests.get(
+                f"{self.BASE_URL}/stations",
+                headers=self._headers(user),
+                params={"query": query, "limit": 50},
+                timeout=self.timeout_seconds,
+            )
+            if response.status_code < 400:
+                payload = response.json()
+                if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                    candidates = payload["data"]
+            else:
+                logging.debug("Station search failed query=%s status=%s", query, response.status_code)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Station search errored query=%s error=%s", query, exc)
+
+        if candidates:
+            return candidates
+
+        # Fallback for when the search endpoint is unavailable.
+        try:
+            response = requests.get(
+                f"{self.BASE_URL}/trains/station/autocomplete/{quote(query)}",
+                headers=self._headers(user),
+                timeout=self.timeout_seconds,
+            )
+            if response.status_code >= 400:
+                logging.warning("Station autocomplete failed query=%s status=%s", query, response.status_code)
+                return []
+            payload = response.json()
+            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                return payload["data"]
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Station autocomplete errored query=%s error=%s", query, exc)
+
+        return []
+
+    def _search_stations_by_bbox(
+        self,
+        user: UserConfig,
+        latitude: float,
+        longitude: float,
+        delta: float = 0.05,
+    ) -> List[Dict[str, Any]]:
+        params = {
+            "min_lat": round(latitude - delta, 6),
+            "max_lat": round(latitude + delta, 6),
+            "min_lon": round(longitude - delta, 6),
+            "max_lon": round(longitude + delta, 6),
+            "limit": 1000,
+            "withIdentifiers": "true",
+        }
+        try:
+            response = requests.get(
+                f"{self.BASE_URL}/stations",
+                headers=self._headers(user),
+                params=params,
+                timeout=self.timeout_seconds,
+            )
+            if response.status_code >= 400:
+                logging.warning(
+                    "Station bbox lookup failed lat=%s lon=%s status=%s",
+                    latitude,
+                    longitude,
+                    response.status_code,
+                )
+                return []
+            payload = response.json()
+            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                return payload["data"]
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Station bbox lookup errored lat=%s lon=%s error=%s", latitude, longitude, exc)
+
+        return []
+
+    def _pick_eva_match(
+        self,
+        candidates: List[Dict[str, Any]],
+        station_name: str,
+        eva: int,
+    ) -> Optional[Dict[str, Any]]:
+        matches = [c for c in candidates if self._candidate_matches_eva(c, eva)]
+        if not matches:
+            return None
+        return max(matches, key=lambda c: self._score_station_candidate(c, station_name, eva))
+
+    @staticmethod
+    def _distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+        radius_km = 6371.0
+        phi1, phi2 = radians(lat1), radians(lat2)
+        d_phi = radians(lat2 - lat1)
+        d_lambda = radians(lon2 - lon1)
+        a = sin(d_phi / 2) ** 2 + cos(phi1) * cos(phi2) * sin(d_lambda / 2) ** 2
+        return 2 * radius_km * atan2(sqrt(a), sqrt(1 - a))
+
+    def _pick_geo_name_match(
+        self,
+        candidates: List[Dict[str, Any]],
+        station_name: str,
+        latitude: float,
+        longitude: float,
+        max_distance_km: float = 1.0,
+    ) -> Optional[Dict[str, Any]]:
+        def normalize(value: str) -> str:
+            return re.sub(r"[^a-z0-9]+", "", value.casefold())
+
+        needle = normalize(station_name)
+        if not needle:
+            return None
+
+        nearby: List[Tuple[float, Dict[str, Any]]] = []
+        for candidate in candidates:
+            if normalize(str(candidate.get("name") or "")) != needle:
+                continue
+            lat = _to_float(candidate.get("latitude"))
+            lon = _to_float(candidate.get("longitude"))
+            if lat is None or lon is None:
+                continue
+            distance = self._distance_km(latitude, longitude, lat, lon)
+            if distance <= max_distance_km:
+                nearby.append((distance, candidate))
+
+        if not nearby:
+            return None
+        # Prefer real DB stations (RIL100) over nearby duplicates, then the closest one.
+        return min(
+            nearby,
+            key=lambda pair: (0 if self._candidate_has_ril100(pair[1]) else 1, pair[0]),
+        )[1]
+
+    def get_station_by_name(
+        self,
+        user: UserConfig,
+        station_name: str,
+        eva: Optional[int] = None,
+        latitude: Optional[float] = None,
+        longitude: Optional[float] = None,
+    ) -> Optional[str]:
         query = station_name.strip()
-        if not query:
-            return None
 
-        url = f"{self.BASE_URL}/trains/station/autocomplete/{quote(query)}"
-        response = requests.get(
-            url,
-            headers=self._headers(user),
-            timeout=self.timeout_seconds,
-        )
-        if response.status_code >= 400:
-            logging.warning("Station autocomplete failed query=%s status=%s", query, response.status_code)
-            return None
+        candidates = self._search_stations_by_name(user, query) if query else []
 
-        payload = response.json()
-        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-            return None
+        if eva is None:
+            if not candidates:
+                return None
+            best_candidate = max(
+                candidates,
+                key=lambda candidate: self._score_station_candidate(candidate, query, eva),
+            )
+            source = "name"
+        else:
+            best_candidate = self._pick_eva_match(candidates, query, eva)
+            source = "name"
 
-        candidates = payload["data"]
-        if not candidates:
-            return None
+            # A station is only trusted when its EVA matches; otherwise search the
+            # geographic neighbourhood reported by travelynx and match by EVA there.
+            if best_candidate is None and latitude is not None and longitude is not None:
+                bbox_candidates = self._search_stations_by_bbox(user, latitude, longitude)
+                best_candidate = self._pick_eva_match(bbox_candidates, query, eva)
+                source = "bbox"
 
-        best_candidate = max(candidates, key=lambda candidate: self._score_station_candidate(candidate, query))
+                # Some Träwelling stations carry no EVA at all. For those, fall back to
+                # an exact name match within a very small radius of the travelynx position.
+                if best_candidate is None:
+                    best_candidate = self._pick_geo_name_match(
+                        bbox_candidates or candidates,
+                        query,
+                        latitude,
+                        longitude,
+                    )
+                    source = "geo_name"
+
+            if best_candidate is None:
+                logging.warning(
+                    "Could not resolve station with matching EVA query=%s eva=%s lat=%s lon=%s",
+                    query,
+                    eva,
+                    latitude,
+                    longitude,
+                )
+                return None
+
         station_id = best_candidate.get("id")
         if station_id is None:
             return None
 
         logging.info(
-            "Resolved station by name query=%s candidate=%s station_id=%s",
+            "Resolved station query=%s eva=%s source=%s candidate=%s station_id=%s",
             query,
+            eva,
+            source,
             best_candidate.get("name"),
             station_id,
         )
@@ -653,6 +817,25 @@ def get_stop_meta(route_stop: Any) -> Dict[str, Any]:
     return {}
 
 
+def _to_float(value: Any) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def get_stop_coordinates(route_stop: Any) -> Tuple[Optional[float], Optional[float]]:
+    meta = get_stop_meta(route_stop)
+    return _to_float(meta.get("lat")), _to_float(meta.get("lon"))
+
+
+def get_latlon(journey: Dict[str, Any], key: str) -> Tuple[Optional[float], Optional[float]]:
+    value = journey.get(key)
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        return _to_float(value[0]), _to_float(value[1])
+    return None, None
+
+
 def _parse_epoch_value(value: Any) -> Optional[int]:
     if value in (None, 0, "0", "0.0", "0.000000"):
         return None
@@ -765,6 +948,8 @@ def resolve_station_id(
     user: UserConfig,
     eva: Optional[int],
     station_name: Optional[str] = None,
+    latitude: Optional[float] = None,
+    longitude: Optional[float] = None,
 ) -> Optional[str]:
     if eva is None:
         if station_name:
@@ -775,9 +960,17 @@ def resolve_station_id(
     if cached:
         return cached
 
-    station_id = traewelling_client.get_station_by_eva(user, eva)
-    if not station_id and station_name:
-        station_id = traewelling_client.get_station_by_name(user, station_name)
+    if not station_name and latitude is None:
+        logging.warning("Cannot resolve station without name or coordinates eva=%s", eva)
+        return None
+
+    station_id = traewelling_client.get_station_by_name(
+        user,
+        station_name or "",
+        eva,
+        latitude,
+        longitude,
+    )
     if station_id:
         store.set_station_id(eva, station_id)
     return station_id
@@ -915,7 +1108,16 @@ def build_stopovers(
             stop_eva_int = None
 
         stop_name = str(stop[0]) if stop and stop[0] is not None else None
-        station_id = resolve_station_id(store, traewelling_client, user, stop_eva_int, stop_name)
+        stop_lat, stop_lon = get_stop_coordinates(stop)
+        station_id = resolve_station_id(
+            store,
+            traewelling_client,
+            user,
+            stop_eva_int,
+            stop_name,
+            stop_lat,
+            stop_lon,
+        )
         if not station_id:
             continue
 
@@ -1042,12 +1244,17 @@ def sync_one_user(
             if from_eva is None or to_eva is None:
                 raise ValueError("Journey has no from_eva/to_eva")
 
+            from_lat, from_lon = get_latlon(journey, "from_latlon")
+            to_lat, to_lon = get_latlon(journey, "to_latlon")
+
             station_origin_id = resolve_station_id(
                 store,
                 traewelling_client,
                 user,
                 int(from_eva),
                 str(journey.get("from_name") or ""),
+                from_lat,
+                from_lon,
             )
             station_destination_id = resolve_station_id(
                 store,
@@ -1055,6 +1262,8 @@ def sync_one_user(
                 user,
                 int(to_eva),
                 str(journey.get("to_name") or ""),
+                to_lat,
+                to_lon,
             )
             if not station_origin_id or not station_destination_id:
                 raise ValueError("Could not resolve origin or destination station ID")
@@ -1088,13 +1297,25 @@ def sync_one_user(
 
             trip_origin_name = str(first_stop[0]) if first_stop[0] is not None else ""
             trip_destination_name = str(last_stop[0]) if last_stop[0] is not None else ""
-            trip_origin_id = resolve_station_id(store, traewelling_client, user, full_origin_eva, trip_origin_name)
+            trip_origin_lat, trip_origin_lon = get_stop_coordinates(first_stop)
+            trip_destination_lat, trip_destination_lon = get_stop_coordinates(last_stop)
+            trip_origin_id = resolve_station_id(
+                store,
+                traewelling_client,
+                user,
+                full_origin_eva,
+                trip_origin_name,
+                trip_origin_lat,
+                trip_origin_lon,
+            )
             trip_destination_id = resolve_station_id(
                 store,
                 traewelling_client,
                 user,
                 full_destination_eva,
                 trip_destination_name,
+                trip_destination_lat,
+                trip_destination_lon,
             )
             if not trip_origin_id or not trip_destination_id:
                 raise ValueError("Could not resolve full-route origin or destination station ID")
