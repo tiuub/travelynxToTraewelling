@@ -1309,7 +1309,7 @@ def build_trip_payload(
 
     return {
         "lineName": line_name,
-        "journeyNumber": "",
+        "journeyNumber": line_no,
         "originId": station_origin_id,
         "originDeparturePlanned": origin_departure_planned,
         "originDepartureReal": origin_departure_real,
