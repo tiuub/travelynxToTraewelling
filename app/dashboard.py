@@ -15,6 +15,7 @@ from typing import Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
 from app.retry import MAX_SYNC_FAILURES
+from app.stations import journey_station_evas
 
 
 def render_dashboard(db_path: str, csrf_token: str = "") -> str:
@@ -26,7 +27,7 @@ def render_dashboard(db_path: str, csrf_token: str = "") -> str:
             """
             SELECT user_name, journey_id, attempts, last_failed_at, stage, error,
                    origin, destination, operator_name, operator_id, diagnostics,
-                   attempts_since_reset, retry_not_before
+                   attempts_since_reset, retry_not_before, refresh_stations_requested
             FROM import_failures ORDER BY last_failed_at DESC
             """
         ).fetchall()
@@ -111,6 +112,16 @@ def render_dashboard(db_path: str, csrf_token: str = "") -> str:
             status = f'Wartet bis {text(format_until(row["retry_not_before"]))}'
         else:
             status = "Beim nächsten Durchlauf"
+        if row["refresh_stations_requested"]:
+            station_action = '<span class="muted">Bahnhofs-Neusuche vorgemerkt</span>'
+        else:
+            station_action = (
+                '<form method="post" action="/refresh-stations">'
+                f'<input type="hidden" name="token" value="{html.escape(csrf_token, quote=True)}">'
+                f'<input type="hidden" name="user" value="{html.escape(row["user_name"], quote=True)}">'
+                f'<input type="hidden" name="journey_id" value="{journey_id}">'
+                '<button type="submit">Bahnhöfe neu suchen &amp; erneut versuchen</button></form>'
+            )
         rows.append(
             f'<tr><td>{text(row["user_name"])}</td>'
             f'<td><a href="https://travelynx.de/journey/{journey_id}" '
@@ -122,7 +133,8 @@ def render_dashboard(db_path: str, csrf_token: str = "") -> str:
             f'<td>{row["attempts"]}</td>'
             f'<td>{row["attempts_since_reset"]} / {MAX_SYNC_FAILURES}<br>{status}</td>'
             f'<td>{text(row["last_failed_at"])}</td></tr>'
-            f'<tr class="details-row"><td colspan="7"><details class="failure-details">'
+            f'<tr class="details-row"><td colspan="7"><div class="station-refresh">{station_action}</div>'
+            f'<details class="failure-details">'
             f'<summary>Details anzeigen</summary>{details}</details></td></tr>'
         )
     if not rows:
@@ -148,6 +160,7 @@ def render_dashboard(db_path: str, csrf_token: str = "") -> str:
     .empty {{ text-align: center; padding: 2rem; color: #596a80; }} a {{ color: #145bb2; }}
     summary {{ cursor: pointer; color: #145bb2; }}
     .details-row td {{ padding-top: .4rem; background: #fafcff; }}
+    .station-refresh {{ margin-bottom: .5rem; }} .station-refresh button {{ white-space: normal; }}
     .json-viewer, pre {{ max-height: 25rem; overflow: auto; background: #f3f6fa;
       padding: .7rem; border-radius: .4rem; font-family: monospace; overflow-wrap: anywhere; }}
     .json-node summary {{ color: inherit; }}
@@ -173,7 +186,8 @@ def render_dashboard(db_path: str, csrf_token: str = "") -> str:
   <h2>Fehlgeschlagene Fahrten</h2>
   <p class="hint">Fehler werden seit Aktivierung des Dashboards erfasst. Versuche zählen fehlgeschlagene
   Sync-Durchläufe, nicht einzelne HTTP-Anfragen. Nach drei Fehlversuchen pausiert die Fahrt.
-  Erneut freigegebene Fahrten werden beim nächsten Durchlauf versucht; eine Wartezeit nach HTTP 429 bleibt bestehen.</p>
+  Erneut freigegebene Fahrten und vorgemerkte Bahnhofs-Neusuchen starten beim nächsten Durchlauf;
+  eine Wartezeit nach HTTP 429 bleibt bestehen.</p>
   <div class="table"><table>
     <thead><tr><th>Benutzer</th><th>Fahrt / Strecke</th><th>Schritt / letzter Fehler</th>
       <th>Betreiber / ID</th><th>Fehlversuche gesamt</th><th>Aktuelles Limit / Status</th>
@@ -263,7 +277,8 @@ def make_handler(db_path: str, dashboard_origin: str = ""):
             self.wfile.write(body)
 
         def do_POST(self) -> None:
-            if urlsplit(self.path).path != "/retry":
+            action = urlsplit(self.path).path
+            if action not in ("/retry", "/refresh-stations"):
                 self.send_error(404)
                 return
             if not self.is_allowed_origin():
@@ -292,17 +307,41 @@ def make_handler(db_path: str, dashboard_origin: str = ""):
                 uri = Path(db_path).resolve().as_uri() + "?mode=rw"
                 with closing(sqlite3.connect(uri, uri=True)) as conn:
                     with conn:
-                        updated = conn.execute(
-                            "UPDATE import_failures SET attempts_since_reset = 0 "
-                            "WHERE user_name = ? AND journey_id = ? AND attempts_since_reset >= ?",
-                            (user_name, journey_id, MAX_SYNC_FAILURES),
-                        ).rowcount
-            except sqlite3.Error:
+                        if action == "/retry":
+                            updated = conn.execute(
+                                "UPDATE import_failures SET attempts_since_reset = 0 "
+                                "WHERE user_name = ? AND journey_id = ? AND attempts_since_reset >= ?",
+                                (user_name, journey_id, MAX_SYNC_FAILURES),
+                            ).rowcount
+                        else:
+                            updated = conn.execute(
+                                "UPDATE import_failures SET attempts_since_reset = 0, "
+                                "refresh_stations_requested = 1 "
+                                "WHERE user_name = ? AND journey_id = ? AND refresh_stations_requested = 0",
+                                (user_name, journey_id),
+                            ).rowcount
+                            if updated:
+                                row = conn.execute(
+                                    "SELECT diagnostics FROM import_failures WHERE user_name = ? AND journey_id = ?",
+                                    (user_name, journey_id),
+                                ).fetchone()
+                                diagnostics = json.loads(row[0]) if row[0] is not None else {}
+                                if not isinstance(diagnostics, dict):
+                                    raise ValueError("Invalid stored diagnostics")
+                                evas = journey_station_evas(diagnostics.get("travelynx_journey"))
+                                conn.executemany(
+                                    "DELETE FROM station_cache WHERE eva = ?", ((eva,) for eva in evas),
+                                )
+                                logging.info(
+                                    "Station refresh queued user=%s journey_id=%s cached_entries=%s",
+                                    user_name, journey_id, len(evas),
+                                )
+            except (sqlite3.Error, ValueError):
                 logging.exception("Could not resume failed import")
                 self.send_error(503, "Dashboard state unavailable")
                 return
             if not updated:
-                self.send_error(409, "Import is not paused")
+                self.send_error(409, "Import cannot be resumed or station refresh is already pending")
                 return
             self.send_response(303)
             self.send_header("Location", "/")

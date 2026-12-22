@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 
 from app.dashboard import make_handler, render_dashboard
 from app.main import StateStore, TraewellingClient, TraewellingRequestError, UserConfig, sync_one_user
+from app.stations import journey_station_evas
 
 
 class DashboardTests(unittest.TestCase):
@@ -86,8 +87,10 @@ class DashboardTests(unittest.TestCase):
             self.assertIn('class="number">1</span>Erfolgreich', render_dashboard(legacy_path))
             self.assertIn("Für diesen älteren Fehler sind keine Details gespeichert", render_dashboard(legacy_path))
             self.assertEqual(
-                legacy.conn.execute("SELECT attempts, attempts_since_reset FROM import_failures").fetchone(),
-                (2, 0),
+                legacy.conn.execute(
+                    "SELECT attempts, attempts_since_reset, refresh_stations_requested FROM import_failures"
+                ).fetchone(),
+                (2, 0, 0),
             )
         finally:
             legacy.conn.close()
@@ -162,9 +165,8 @@ class DashboardTests(unittest.TestCase):
         }
         self.store.record_failure(self.user, 7, "Fahrt laden", ValueError("error"), {}, None, None, diagnostics)
         page = render_dashboard(self.db_path)
-        self.assertIn(
-            '<tr class="details-row"><td colspan="7"><details class="failure-details">', page,
-        )
+        self.assertIn('<tr class="details-row"><td colspan="7">', page)
+        self.assertIn('<details class="failure-details">', page)
         self.assertIn('<details class="json-node" open>', page)
         self.assertIn('<details class="json-node"><summary>', page)
         self.assertIn("9007199254740993", page)
@@ -278,6 +280,179 @@ class DashboardTests(unittest.TestCase):
         with patch("app.main.time.time", return_value=2000):
             sync_one_user(self.user, self.store, travelynx, Mock())
         travelynx.get_journey.assert_called_once()
+
+    def test_station_refresh_button_retries_with_fresh_journey_stations(self):
+        old_journey = {
+            "from_eva": 10, "to_eva": 20,
+            "route": [["A", 1, {}], ["B", 2, {}], ["C", 3, {}]],
+        }
+        diagnostics = {
+            "travelynx_journey": old_journey, "travelynx_history": None,
+            "operator_source": None, "created_trip_id": None, "trip_payload": None,
+            "checkin_payload": None, "traewelling_response": None,
+        }
+        for eva in (1, 2, 3, 4, 10, 20, 99):
+            self.store.set_station_id(eva, f"old-{eva}")
+        for _ in range(3):
+            self.store.record_failure(
+                self.user, 7, "Fahrt erstellen", ValueError("invalid stopover"),
+                old_journey, None, None, diagnostics, retry_not_before=1000,
+            )
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.db_path))
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with urlopen(base + "/") as response:
+            page = response.read().decode("utf-8")
+        self.assertIn("Bahnhöfe neu suchen &amp; erneut versuchen", page)
+        match = re.search(r'name="token" value="([^"]+)"', page)
+        if match is None:
+            self.fail("Token missing")
+
+        def post(origin, token):
+            body = urlencode({"user": "Alice", "journey_id": 7, "token": token}).encode("utf-8")
+            return urlopen(Request(base + "/refresh-stations", data=body, headers={"Origin": origin}))
+
+        with self.assertRaises(HTTPError) as error:
+            post("http://attacker.example", match.group(1))
+        self.assertEqual(error.exception.code, 403)
+        error.exception.close()
+        with self.assertRaises(HTTPError) as error:
+            post(base, "wrong")
+        self.assertEqual(error.exception.code, 403)
+        error.exception.close()
+        self.assertEqual(self.store.get_station_id(2), "old-2")
+        with post(base, match.group(1)) as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("Bahnhofs-Neusuche vorgemerkt", response.read().decode("utf-8"))
+        with self.assertRaises(HTTPError) as error:
+            post(base, match.group(1))
+        self.assertEqual(error.exception.code, 409)
+        error.exception.close()
+        self.assertEqual(
+            self.store.conn.execute(
+                "SELECT attempts, attempts_since_reset, refresh_stations_requested, retry_not_before "
+                "FROM import_failures"
+            ).fetchone(),
+            (3, 0, 1, 1000),
+        )
+        for eva in (1, 2, 3, 10, 20):
+            self.assertIsNone(self.store.get_station_id(eva))
+        self.assertEqual(self.store.get_station_id(4), "old-4")
+        self.assertEqual(self.store.get_station_id(99), "old-99")
+
+        # Another journey may refill a shared cache entry before this retry.
+        self.store.set_station_id(2, "stale-again")
+        current_journey = {
+            **old_journey, "sched_arr_ts": 1, "from_name": "Start", "to_name": "Ziel",
+            "route": [["A", 1, {}], ["B", 2, {}], ["Neu", 4, {}], ["C", 3, {}]],
+        }
+        travelynx = Mock()
+        travelynx.get_history.return_value = [{"id": 7, "checkin_ts": 1}]
+        travelynx.get_journey.return_value = current_journey
+        traewelling = Mock()
+        traewelling.get_station_by_name.side_effect = lambda user, name, eva, lat, lon: f"fresh-{eva}"
+        traewelling.resolve_operator.return_value = "operator"
+        traewelling.create_trip.return_value = 123
+        traewelling.create_checkin.return_value = 456
+        timing = {
+            "arrival_planned": 1, "arrival_real": 1,
+            "departure_planned": 1, "departure_real": 1,
+        }
+        with patch("app.main.build_route_times", return_value=[timing] * 4):
+            sync_one_user(self.user, self.store, travelynx, traewelling)
+        payload = traewelling.create_trip.call_args.args[1]
+        self.assertEqual(payload["originId"], "fresh-1")
+        self.assertEqual(payload["destinationId"], "fresh-3")
+        self.assertEqual([stop["stationId"] for stop in payload["stopovers"]], ["fresh-2", "fresh-4"])
+        checkin = traewelling.create_checkin.call_args.args[1]
+        self.assertEqual((checkin["start"], checkin["destination"]), ("fresh-10", "fresh-20"))
+        self.assertTrue(self.store.is_transferred("Alice", 7))
+        self.assertEqual(self.store.get_station_id(99), "old-99")
+
+    def test_station_refresh_remains_pending_if_journey_cannot_be_imported_yet(self):
+        self.store.record_failure(self.user, 7, "Fahrt laden", ValueError("error"), {}, None, None)
+        with self.store.conn:
+            self.store.conn.execute("UPDATE import_failures SET refresh_stations_requested = 1")
+        travelynx = Mock()
+        travelynx.get_history.return_value = [{"id": 7, "checkin_ts": 1}]
+        travelynx.get_journey.side_effect = ValueError("offline")
+        sync_one_user(self.user, self.store, travelynx, Mock())
+        self.assertEqual(self.store.conn.execute(
+            "SELECT refresh_stations_requested FROM import_failures"
+        ).fetchone()[0], 1)
+
+    def test_station_refresh_works_without_old_details_and_respects_rate_limit(self):
+        self.store.set_station_id(1, "old")
+        for _ in range(3):
+            self.store.record_failure(
+                self.user, 7, "Fahrt laden", ValueError("error"), {}, None, None,
+                retry_not_before=2000,
+            )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.db_path))
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with urlopen(base + "/") as response:
+            page = response.read().decode("utf-8")
+        match = re.search(r'name="token" value="([^"]+)"', page)
+        if match is None:
+            self.fail("Token missing")
+        form = urlencode({"user": "Alice", "journey_id": 7, "token": match.group(1)}).encode("utf-8")
+        with urlopen(Request(base + "/refresh-stations", data=form, headers={"Origin": base})):
+            pass
+        self.assertEqual(self.store.get_station_id(1), "old")
+        self.store.conn.close()
+        self.store = StateStore(self.db_path)
+        self.assertEqual(self.store.conn.execute(
+            "SELECT attempts_since_reset, refresh_stations_requested, retry_not_before FROM import_failures"
+        ).fetchone(), (0, 1, 2000))
+
+        travelynx = Mock()
+        travelynx.get_history.return_value = [{"id": 7, "checkin_ts": 1}]
+        travelynx.get_journey.return_value = {
+            "from_eva": 1, "to_eva": 2, "from_name": "A", "to_name": "B", "sched_arr_ts": 1,
+            "route": [["A", 1, {}], ["B", 2, {}]],
+        }
+        traewelling = Mock()
+        traewelling.get_station_by_name.return_value = "fresh"
+        with patch("app.main.time.time", return_value=1999):
+            sync_one_user(self.user, self.store, travelynx, traewelling)
+        travelynx.get_journey.assert_not_called()
+        with patch("app.main.time.time", return_value=2000), \
+             patch("app.main.build_route_times", return_value=None):
+            sync_one_user(self.user, self.store, travelynx, traewelling)
+        self.assertEqual(self.store.get_station_id(1), "fresh")
+        self.assertEqual(self.store.conn.execute(
+            "SELECT refresh_stations_requested FROM import_failures"
+        ).fetchone()[0], 1)
+
+        travelynx.get_journey.side_effect = None
+        travelynx.get_journey.return_value = {
+            "from_eva": 1, "to_eva": 2, "sched_arr_ts": 1,
+            "route": [["A", 1, {}], ["B", 2, {}]],
+        }
+        traewelling = Mock()
+        traewelling.get_station_by_name.return_value = "station"
+        with patch("app.main.build_route_times", return_value=None):
+            sync_one_user(self.user, self.store, travelynx, traewelling)
+        self.assertEqual(self.store.conn.execute(
+            "SELECT refresh_stations_requested FROM import_failures"
+        ).fetchone()[0], 1)
+
+    def test_station_evas_ignore_invalid_route_values(self):
+        journey = {
+            "from_eva": "123", "to_eva": None,
+            "route": [["A", "456"], ["B", "invalid"], [], "bad", ["C", "00123"]],
+        }
+        self.assertEqual(journey_station_evas(journey), {"123", "456"})
 
     def test_server_500_stops_after_three_sync_requests(self):
         travelynx = Mock()

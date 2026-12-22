@@ -16,6 +16,7 @@ import requests
 
 from app.dashboard import start_dashboard
 from app.retry import MAX_INLINE_RETRY_DELAY, MAX_SYNC_FAILURES, retry_after_timestamp
+from app.stations import journey_station_evas
 
 
 DEFAULT_CONFIG_PATH = "config/config.json"
@@ -119,6 +120,10 @@ class StateStore:
             )
         if "retry_not_before" not in columns:
             self.conn.execute("ALTER TABLE import_failures ADD COLUMN retry_not_before REAL")
+        if "refresh_stations_requested" not in columns:
+            self.conn.execute(
+                "ALTER TABLE import_failures ADD COLUMN refresh_stations_requested INTEGER NOT NULL DEFAULT 0"
+            )
         self.conn.commit()
 
     def is_transferred(self, user_name: str, journey_id: int) -> bool:
@@ -231,6 +236,27 @@ class StateStore:
             (str(eva), station_id, datetime.now(timezone.utc).isoformat()),
         )
         self.conn.commit()
+
+    def refresh_journey_stations(self, user_name: str, journey_id: int, journey: Dict[str, Any]) -> bool:
+        with self.conn:
+            requested = self.conn.execute(
+                "SELECT 1 FROM import_failures "
+                "WHERE user_name = ? AND journey_id = ? AND refresh_stations_requested = 1",
+                (user_name, journey_id),
+            ).fetchone()
+            if requested:
+                evas = journey_station_evas(journey)
+                self.conn.executemany("DELETE FROM station_cache WHERE eva = ?", ((eva,) for eva in evas))
+                logging.info("Refreshing stations user=%s journey_id=%s count=%s", user_name, journey_id, len(evas))
+        return requested is not None
+
+    def complete_station_refresh(self, user_name: str, journey_id: int) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE import_failures SET refresh_stations_requested = 0 "
+                "WHERE user_name = ? AND journey_id = ?",
+                (user_name, journey_id),
+            )
 
 
 class TraewellingRequestError(RuntimeError):
@@ -1564,6 +1590,7 @@ def sync_one_user(
                 )
                 continue
 
+            stations_refreshing = store.refresh_journey_stations(user.name, journey_id, journey)
             from_eva = journey.get("from_eva")
             to_eva = journey.get("to_eva")
             if from_eva is None or to_eva is None:
@@ -1699,6 +1726,8 @@ def sync_one_user(
                 stopovers=stopovers,
             )
 
+            if stations_refreshing:
+                store.complete_station_refresh(user.name, journey_id)
             stage = "Fahrt erstellen"
             trip_id = traewelling_client.create_trip(user, trip_payload)
 
