@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import closing
+from html.parser import HTMLParser
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -151,6 +152,46 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("<script>history</script>", page)
         self.assertIn("details &lt;not html&gt;", page)
         self.assertIn("journey.user_data.operators", page)
+
+    def test_details_span_table_and_json_tree_preserves_raw_values(self):
+        history = {"nested": {"<script>": [9007199254740993, None, False]}, "empty": []}
+        diagnostics = {
+            "travelynx_history": history, "travelynx_journey": None,
+            "operator_source": None, "created_trip_id": None, "trip_payload": None,
+            "checkin_payload": None, "traewelling_response": None,
+        }
+        self.store.record_failure(self.user, 7, "Fahrt laden", ValueError("error"), {}, None, None, diagnostics)
+        page = render_dashboard(self.db_path)
+        self.assertIn(
+            '<tr class="details-row"><td colspan="7"><details class="failure-details">', page,
+        )
+        self.assertIn('<details class="json-node" open>', page)
+        self.assertIn('<details class="json-node"><summary>', page)
+        self.assertIn("9007199254740993", page)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertNotIn("<script>:", page)
+
+        class PreParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.inside_pre = False
+                self.raw = ""
+
+            def handle_starttag(self, tag, attrs):
+                if tag == "pre":
+                    self.inside_pre = True
+
+            def handle_endtag(self, tag):
+                if tag == "pre":
+                    self.inside_pre = False
+
+            def handle_data(self, data):
+                if self.inside_pre:
+                    self.raw += data
+
+        parser = PreParser()
+        parser.feed(page)
+        self.assertEqual(json.loads(parser.raw), history)
 
     def test_http_error_preserves_full_response(self):
         client = TraewellingClient(1, 3, "", "")

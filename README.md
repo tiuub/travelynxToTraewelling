@@ -61,6 +61,8 @@ does not record a new failure or clear an earlier one. Errors fetching a user's
 history are not included. Detailed data is available only for failures recorded
 after upgrading; unavailable payloads were not generated before the failure.
 Only the latest failure details are retained, and removed after a successful sync.
+The expandable failure details span the table and include collapsible JSON trees;
+the formatted raw JSON can also be opened for copying.
 
 After three failed sync attempts a journey is paused until **Erneut versuchen**
 is clicked on the dashboard. The button resets the current limit but keeps the
