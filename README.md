@@ -78,12 +78,13 @@ stops are cleared again and resolved as needed. This also handles older failures
 without saved details or changes to the route. The next sync cycle performs the
 attempt; any existing HTTP 429 wait still applies.
 
-The station cache maps EVA/IBNR to Träwelling station IDs indefinitely, across
-users and restarts; it has no automatic expiry. Clearing a mapping therefore
-also affects other journeys using that EVA. The previously failed payload is
-kept only as diagnostic information: each retry builds a new payload from the
-freshly fetched journey and the station IDs resolved for that attempt. A fresh
-lookup may still return the same ID.
+The station cache maps EVA/IBNR to Träwelling station IDs for 48 hours after
+the last successful lookup, across users and restarts. An expired entry is
+removed on its next use and looked up again; cache hits do not extend its
+lifetime. Clearing a mapping also affects other journeys using that EVA. The
+previously failed payload is kept only as diagnostic information: each retry
+builds a new payload from the freshly fetched journey and the station IDs
+resolved for that attempt. A fresh lookup may still return the same ID.
 
 By default, the dashboard accepts only `localhost`, `127.0.0.1` or `::1` as
 host names. To use a reverse proxy, set its exact browser-facing origin in the

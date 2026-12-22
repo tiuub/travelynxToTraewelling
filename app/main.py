@@ -7,7 +7,7 @@ import time
 from binascii import Error as BinasciiError
 from base64 import urlsafe_b64decode
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import atan2, cos, radians, sin, sqrt
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -31,6 +31,7 @@ CATEGORIES = {
 }
 
 MISSING_TIME_REPAIR_SECONDS = 5
+STATION_CACHE_TTL = timedelta(hours=48)
 
 
 @dataclass
@@ -221,11 +222,30 @@ class StateStore:
 
     def get_station_id(self, eva: int) -> Optional[str]:
         cur = self.conn.execute(
-            "SELECT station_id FROM station_cache WHERE eva = ?",
+            "SELECT station_id, updated_at FROM station_cache WHERE eva = ?",
             (str(eva),),
         )
         row = cur.fetchone()
-        return row[0] if row else None
+        if row is None:
+            return None
+
+        now = datetime.now(timezone.utc)
+        try:
+            updated_at = datetime.fromisoformat(row[1])
+            if updated_at.utcoffset() is None or updated_at > now:
+                raise ValueError("timestamp is missing a timezone or is in the future")
+        except (TypeError, ValueError) as exc:
+            logging.warning("Invalid station cache timestamp eva=%s value=%r error=%s", eva, row[1], exc)
+        else:
+            if now - updated_at < STATION_CACHE_TTL:
+                return row[0]
+
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM station_cache WHERE eva = ? AND station_id = ? AND updated_at = ?",
+                (str(eva), row[0], row[1]),
+            )
+        return None
 
     def set_station_id(self, eva: int, station_id: str) -> None:
         self.conn.execute(
