@@ -31,7 +31,7 @@ CATEGORIES = {
 }
 
 MISSING_TIME_REPAIR_SECONDS = 5
-STATION_CACHE_TTL = timedelta(hours=48)
+DEFAULT_STATION_CACHE_TTL_SECONDS = 48 * 60 * 60
 
 
 @dataclass
@@ -56,13 +56,15 @@ class AppConfig:
     operators_url: str
     operators_path: str
     operators_cache_ttl_seconds: int
+    station_cache_ttl_seconds: int
 
 
 class StateStore:
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, station_cache_ttl_seconds: int = DEFAULT_STATION_CACHE_TTL_SECONDS) -> None:
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
         self.conn = sqlite3.connect(db_path)
         self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.station_cache_ttl = timedelta(seconds=station_cache_ttl_seconds)
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -237,7 +239,7 @@ class StateStore:
         except (TypeError, ValueError) as exc:
             logging.warning("Invalid station cache timestamp eva=%s value=%r error=%s", eva, row[1], exc)
         else:
-            if now - updated_at < STATION_CACHE_TTL:
+            if now - updated_at < self.station_cache_ttl:
                 return row[0]
 
         with self.conn:
@@ -1447,6 +1449,9 @@ def load_config(config_path: str) -> AppConfig:
         operators_cache_ttl_seconds=int(
             raw.get("traewelling", {}).get("operators_cache_ttl_seconds", 86400)
         ),
+        station_cache_ttl_seconds=int(
+            raw.get("traewelling", {}).get("station_cache_ttl_seconds", DEFAULT_STATION_CACHE_TTL_SECONDS)
+        ),
     )
 
 
@@ -1847,7 +1852,7 @@ def main() -> None:
     if not config.users:
         raise ValueError("No users configured")
 
-    store = StateStore(state_db_path)
+    store = StateStore(state_db_path, station_cache_ttl_seconds=config.station_cache_ttl_seconds)
     start_dashboard(state_db_path)
     run_loop(config, store)
 

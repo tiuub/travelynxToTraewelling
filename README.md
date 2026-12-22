@@ -22,11 +22,14 @@ Python service running in Docker. It periodically:
 ## Configuration
 
 Copy [config/config.example.json](config/config.example.json) to `config/config.json` and fill credentials.
+Existing configurations can add the cache TTL settings below; missing settings
+use the defaults. Restart the service after changing the configuration.
 
 Operator source:
 
 - Operators are resolved on demand via the Träwelling operators API (`traewelling.operators_url`), using its `query=` name filter.
 - Results are cached in memory for `traewelling.operators_cache_ttl_seconds` (default: `86400`, i.e. one day).
+- Station mappings are cached for `traewelling.station_cache_ttl_seconds` (default: `172800`, i.e. 48 hours). Set either cache TTL to `0` to disable reuse.
 - If the query finds nothing, the service falls back to `config/operators.json` (or `traewelling.operators_path`), then to the full operator list, and finally to `default_operator_id` from the user config.
 - `default_operator_id` may be an operator UUID (preferred) or a numeric legacy ID.
 
@@ -78,8 +81,8 @@ stops are cleared again and resolved as needed. This also handles older failures
 without saved details or changes to the route. The next sync cycle performs the
 attempt; any existing HTTP 429 wait still applies.
 
-The station cache maps EVA/IBNR to Träwelling station IDs for 48 hours after
-the last successful lookup, across users and restarts. An expired entry is
+The station cache maps EVA/IBNR to Träwelling station IDs for the configured
+TTL after the last successful lookup, across users and restarts. An expired entry is
 removed on its next use and looked up again; cache hits do not extend its
 lifetime. Clearing a mapping also affects other journeys using that EVA. The
 previously failed payload is kept only as diagnostic information: each retry
@@ -109,7 +112,7 @@ sync still counts toward the three-failure pause.
 
 ## Notes
 
-- Operators are resolved by name against the Träwelling operators API and cached for a day; the resolved value is the operator UUID.
+- Operators are resolved by name against the Träwelling operators API and cached for one day by default; the resolved value is the operator UUID.
 - Stations are resolved by name and then verified against the EVA/IBNR from travelynx. Träwelling's `identifier_provider=ibnr` lookup is no longer functional, and the EVA is instead matched against the station's `identifiers` (e.g. `de:16073:8010309`).
 - If no name result carries the expected EVA, the service searches the bounding box around the coordinates reported by travelynx and matches by EVA there.
 - Stations that Träwelling stores without any EVA are matched by exact name within 1 km of the travelynx position.

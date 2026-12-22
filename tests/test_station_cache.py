@@ -1,21 +1,20 @@
+import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from app.main import StateStore, UserConfig, resolve_station_id
+from app.main import StateStore, UserConfig, load_config, main, resolve_station_id
 
 
 class StationCacheTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
         self.store = StateStore(str(Path(self.directory.name) / "state.db"))
+        self.addCleanup(self.store.conn.close)
         self.now = datetime(2026, 1, 3, 12, 0, tzinfo=timezone.utc)
-
-    def tearDown(self):
-        self.store.conn.close()
-        self.directory.cleanup()
 
     def put(self, eva, station_id, timestamp):
         with self.store.conn:
@@ -41,6 +40,51 @@ class StationCacheTests(unittest.TestCase):
             "SELECT eva, updated_at FROM station_cache ORDER BY eva"
         ).fetchall()
         self.assertEqual(rows, [("1", fresh)])
+
+    def test_config_defaults_preserve_existing_cache_durations(self):
+        config_path = Path(self.directory.name) / "config.json"
+        config_path.write_text("{}", encoding="utf-8")
+        config = load_config(str(config_path))
+        self.assertEqual(config.operators_cache_ttl_seconds, 86400)
+        self.assertEqual(config.station_cache_ttl_seconds, 172800)
+
+    def test_configured_station_ttl_is_applied_at_startup(self):
+        config_path = Path(self.directory.name) / "config.json"
+        config_path.write_text(json.dumps({
+            "traewelling": {"station_cache_ttl_seconds": 3600, "operators_cache_ttl_seconds": 120},
+            "users": [{
+                "name": "Alice", "travelynx_username": "alice",
+                "travelynx_password": "password", "traewelling_token": "token",
+            }],
+        }), encoding="utf-8")
+        db_path = str(Path(self.directory.name) / "configured.db")
+        with patch.dict("os.environ", {"CONFIG_PATH": str(config_path), "STATE_DB_PATH": db_path}), \
+             patch("app.main.start_dashboard"), patch("app.main.run_loop") as run_loop:
+            main()
+
+        config, store = run_loop.call_args.args
+        self.addCleanup(store.conn.close)
+        self.assertEqual(config.operators_cache_ttl_seconds, 120)
+        with store.conn:
+            store.conn.executemany(
+                "INSERT INTO station_cache (eva, station_id, updated_at) VALUES (?, ?, ?)",
+                [
+                    ("1", "fresh", (self.now - timedelta(seconds=3599)).isoformat()),
+                    ("2", "expired", (self.now - timedelta(seconds=3600)).isoformat()),
+                ],
+            )
+        with patch("app.main.datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.now
+            self.assertEqual(store.get_station_id(1), "fresh")
+            self.assertIsNone(store.get_station_id(2))
+
+    def test_zero_station_ttl_disables_cache_reuse(self):
+        store = StateStore(str(Path(self.directory.name) / "disabled.db"), station_cache_ttl_seconds=0)
+        self.addCleanup(store.conn.close)
+        with patch("app.main.datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.now
+            store.set_station_id(1, "station")
+            self.assertIsNone(store.get_station_id(1))
 
     def test_expired_station_is_fetched_again_and_new_mapping_is_cached(self):
         old = self.now - timedelta(hours=48)

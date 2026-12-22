@@ -6,7 +6,8 @@
   "traewelling": {
     "operators_path": "operators.json",
     "operators_url": "https://traewelling.de/api/v1/operators",
-    "operators_cache_ttl_seconds": 86400
+    "operators_cache_ttl_seconds": 86400,
+    "station_cache_ttl_seconds": 172800
   },
   "users": [
     {
