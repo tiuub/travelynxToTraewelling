@@ -17,7 +17,7 @@ Python service running in Docker. It periodically:
 - Station ID lookup cache (`eva`/IBNR -> Tr\u00e4welling station ID)
 - Retry support for POST requests
 - Persistent state DB (`/data/state.db` in Docker)
-- Read-only local dashboard for successful and failed imports
+- Local dashboard for successful and failed imports and restarting paused imports
 
 ## Configuration
 
@@ -61,12 +61,28 @@ history are not included. Detailed data is available only for failures recorded
 after upgrading; unavailable payloads were not generated before the failure.
 Only the latest failure details are retained, and removed after a successful sync.
 
+After three failed sync attempts a journey is paused until **Erneut versuchen**
+is clicked on the dashboard. The button resets the current limit but keeps the
+failure details and total count; the next attempt happens in a later polling
+cycle. Existing failures get three new attempts when upgrading. The restart
+button accepts requests only from the local machine and requires a same-origin
+form token. The dashboard is still not intended for exposure to a network.
+Use `localhost`, `127.0.0.1` or `::1` in the browser; other host names are
+rejected to protect the local dashboard against DNS rebinding.
+
+Träwelling requests may be repeated up to `retry_count` total HTTP attempts
+for connection failures, timeouts and HTTP 429. HTTP 500 and other non-429
+responses are not retried within the same sync attempt. The service respects
+`Retry-After` for 429; longer waits are deferred without
+blocking the service thread. To avoid further requests during a rate limit,
+all imports wait until that deadline; it persists across restarts and manual
+resets.
+
 ## Notes
 
 - Operators are resolved by name against the Träwelling operators API and cached for a day; the resolved value is the operator UUID.
 - Stations are resolved by name and then verified against the EVA/IBNR from travelynx. Träwelling's `identifier_provider=ibnr` lookup is no longer functional, and the EVA is instead matched against the station's `identifiers` (e.g. `de:16073:8010309`).
 - If no name result carries the expected EVA, the service searches the bounding box around the coordinates reported by travelynx and matches by EVA there.
 - Stations that Träwelling stores without any EVA are matched by exact name within 1 km of the travelynx position.
-- If a station cannot be resolved, that journey is skipped and retried in the next loop.
-- If creating the trip succeeds but check-in fails, the service keeps retrying in future cycles until check-in succeeds.
-- Failed journeys have no overall retry limit: they are tried again in later polling cycles while present in the eligible history. Individual POST requests use `retry_count` attempts; HTTP 4xx responses other than 429 stop that request's retries early.
+- If a station cannot be resolved, the journey is retried in later loops until it succeeds or reaches the failure limit.
+- If creating the trip succeeds but check-in fails, the next sync attempt creates the trip again before retrying check-in.

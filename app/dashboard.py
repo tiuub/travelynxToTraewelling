@@ -1,16 +1,22 @@
 import html
+import hmac
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import threading
+import time
 from contextlib import closing
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+
+from app.retry import MAX_SYNC_FAILURES
 
 
-def render_dashboard(db_path: str) -> str:
+def render_dashboard(db_path: str, csrf_token: str = "") -> str:
     uri = Path(db_path).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         conn.row_factory = sqlite3.Row
@@ -18,10 +24,14 @@ def render_dashboard(db_path: str) -> str:
         failures = conn.execute(
             """
             SELECT user_name, journey_id, attempts, last_failed_at, stage, error,
-                   origin, destination, operator_name, operator_id, diagnostics
+                   origin, destination, operator_name, operator_id, diagnostics,
+                   attempts_since_reset, retry_not_before
             FROM import_failures ORDER BY last_failed_at DESC
             """
         ).fetchall()
+        rate_limit = conn.execute(
+            "SELECT retry_not_before FROM traewelling_rate_limit WHERE id = 1"
+        ).fetchone()
 
     def text(value: object) -> str:
         return html.escape(str(value) if value else "–")
@@ -29,6 +39,19 @@ def render_dashboard(db_path: str) -> str:
     def json_section(title: str, value: object) -> str:
         content = "Nicht verfügbar" if value is None else json.dumps(value, ensure_ascii=False, indent=2)
         return f"<h4>{html.escape(title)}</h4><pre>{html.escape(content)}</pre>"
+
+    def format_until(value: float) -> str:
+        try:
+            return datetime.fromtimestamp(value, timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return f"Unix {value}"
+
+    rate_limit_message = ""
+    if rate_limit and rate_limit[0] > time.time():
+        rate_limit_message = (
+            f'<p class="error">Träwelling-Wartezeit für alle Importe bis '
+            f'{text(format_until(rate_limit[0]))} (UTC).</p>'
+        )
 
     rows = []
     for row in failures:
@@ -46,6 +69,19 @@ def render_dashboard(db_path: str) -> str:
                 + json_section("Träwelling-Check-in-Payload", diagnostics["checkin_payload"])
                 + json_section("Träwelling-Fehlerantwort", diagnostics["traewelling_response"])
             )
+        if row["attempts_since_reset"] >= MAX_SYNC_FAILURES:
+            status = (
+                '<strong class="error">Pausiert</strong>'
+                '<form method="post" action="/retry">'
+                f'<input type="hidden" name="token" value="{html.escape(csrf_token, quote=True)}">'
+                f'<input type="hidden" name="user" value="{html.escape(row["user_name"], quote=True)}">'
+                f'<input type="hidden" name="journey_id" value="{journey_id}">'
+                '<button type="submit">Erneut versuchen</button></form>'
+            )
+        elif row["retry_not_before"] is not None and row["retry_not_before"] > time.time():
+            status = f'Wartet bis {text(format_until(row["retry_not_before"]))}'
+        else:
+            status = "Beim nächsten Durchlauf"
         rows.append(
             f'<tr><td>{text(row["user_name"])}</td>'
             f'<td><a href="https://travelynx.de/journey/{journey_id}" '
@@ -55,10 +91,12 @@ def render_dashboard(db_path: str) -> str:
             f'<td>{text(row["stage"])}<br><span class="error">{text(row["error"])}</span></td>'
             f'<td>{text(row["operator_name"])}<br><span class="muted">'
             f'ID: {text(row["operator_id"])}</span></td>'
-            f'<td>{row["attempts"]}</td><td>{text(row["last_failed_at"])}</td></tr>'
+            f'<td>{row["attempts"]}</td>'
+            f'<td>{row["attempts_since_reset"]} / {MAX_SYNC_FAILURES}<br>{status}</td>'
+            f'<td>{text(row["last_failed_at"])}</td></tr>'
         )
     if not rows:
-        rows.append('<tr><td colspan="6" class="empty">Keine erfassten Fehler.</td></tr>')
+        rows.append('<tr><td colspan="7" class="empty">Keine erfassten Fehler.</td></tr>')
 
     return f"""<!doctype html>
 <html lang="de">
@@ -92,29 +130,48 @@ def render_dashboard(db_path: str) -> str:
 <body><main>
   <h1>Import-Dashboard</h1>
   <p class="hint">Travelynx → Träwelling · Aktualisiert sich jede Minute</p>
+  {rate_limit_message}
   <div class="cards">
     <div class="card"><span class="number">{imported}</span>Erfolgreich übertragen</div>
     <div class="card"><span class="number failed">{len(failures)}</span>Noch nicht erfolgreich</div>
   </div>
   <h2>Fehlgeschlagene Fahrten</h2>
   <p class="hint">Fehler werden seit Aktivierung des Dashboards erfasst. Versuche zählen fehlgeschlagene
-  Sync-Durchläufe, nicht einzelne HTTP-Anfragen. Überspringen erzeugt keinen neuen Fehler.</p>
+  Sync-Durchläufe, nicht einzelne HTTP-Anfragen. Nach drei Fehlversuchen pausiert die Fahrt.
+  Erneut freigegebene Fahrten werden beim nächsten Durchlauf versucht; eine Wartezeit nach HTTP 429 bleibt bestehen.</p>
   <div class="table"><table>
     <thead><tr><th>Benutzer</th><th>Fahrt / Strecke</th><th>Schritt / letzter Fehler</th>
-      <th>Betreiber / ID</th><th>Fehlversuche</th><th>Zuletzt fehlgeschlagen (UTC)</th></tr></thead>
+      <th>Betreiber / ID</th><th>Fehlversuche gesamt</th><th>Aktuelles Limit / Status</th>
+      <th>Zuletzt fehlgeschlagen (UTC)</th></tr></thead>
     <tbody>{"".join(rows)}</tbody>
   </table></div>
 </main></body></html>"""
 
 
 def make_handler(db_path: str):
+    csrf_token = secrets.token_urlsafe(32)
+
     class DashboardHandler(BaseHTTPRequestHandler):
+        def is_local_host(self) -> bool:
+            try:
+                host = urlsplit("http://" + self.headers.get("Host", ""))
+                return (
+                    host.hostname in ("localhost", "127.0.0.1", "::1")
+                    and host.username is None and host.password is None
+                    and not host.path and not host.query and not host.fragment
+                )
+            except ValueError:
+                return False
+
         def do_GET(self) -> None:
+            if not self.is_local_host():
+                self.send_error(403)
+                return
             if urlsplit(self.path).path != "/":
                 self.send_error(404)
                 return
             try:
-                body = render_dashboard(db_path).encode("utf-8")
+                body = render_dashboard(db_path, csrf_token).encode("utf-8")
             except sqlite3.Error:
                 logging.exception("Could not read dashboard state")
                 self.send_error(503, "Dashboard state unavailable")
@@ -124,8 +181,64 @@ def make_handler(db_path: str):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            if urlsplit(self.path).path != "/retry":
+                self.send_error(404)
+                return
+            host = self.headers.get("Host", "")
+            try:
+                origin = urlsplit(self.headers.get("Origin", ""))
+                local_origin = (
+                    self.is_local_host() and origin.scheme == "http" and origin.netloc.lower() == host.lower()
+                )
+            except ValueError:
+                local_origin = False
+            if not local_origin:
+                self.send_error(403)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+                if not 0 < length <= 4096:
+                    raise ValueError("Invalid body length")
+                if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+                    raise ValueError("Invalid content type")
+                form = parse_qs(
+                    self.rfile.read(length).decode("utf-8"), keep_blank_values=True, max_num_fields=3,
+                )
+                if any(len(form.get(key, [])) != 1 for key in ("token", "user", "journey_id")):
+                    raise ValueError("Invalid form")
+                user_name = form["user"][0]
+                journey_id = int(form["journey_id"][0])
+            except (ValueError, UnicodeDecodeError):
+                self.send_error(400)
+                return
+            if not hmac.compare_digest(form["token"][0].encode("utf-8"), csrf_token.encode("ascii")):
+                self.send_error(403)
+                return
+            try:
+                uri = Path(db_path).resolve().as_uri() + "?mode=rw"
+                with closing(sqlite3.connect(uri, uri=True)) as conn:
+                    with conn:
+                        updated = conn.execute(
+                            "UPDATE import_failures SET attempts_since_reset = 0 "
+                            "WHERE user_name = ? AND journey_id = ? AND attempts_since_reset >= ?",
+                            (user_name, journey_id, MAX_SYNC_FAILURES),
+                        ).rowcount
+            except sqlite3.Error:
+                logging.exception("Could not resume failed import")
+                self.send_error(503, "Dashboard state unavailable")
+                return
+            if not updated:
+                self.send_error(409, "Import is not paused")
+                return
+            self.send_response(303)
+            self.send_header("Location", "/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
     return DashboardHandler
 

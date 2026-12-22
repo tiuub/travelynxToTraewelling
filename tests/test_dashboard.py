@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import tempfile
 import threading
@@ -8,7 +9,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 from app.dashboard import make_handler, render_dashboard
 from app.main import StateStore, TraewellingClient, TraewellingRequestError, UserConfig, sync_one_user
@@ -81,6 +83,10 @@ class DashboardTests(unittest.TestCase):
             self.assertTrue(legacy.is_transferred("Alice", 9))
             self.assertIn('class="number">1</span>Erfolgreich', render_dashboard(legacy_path))
             self.assertIn("Für diesen älteren Fehler sind keine Details gespeichert", render_dashboard(legacy_path))
+            self.assertEqual(
+                legacy.conn.execute("SELECT attempts, attempts_since_reset FROM import_failures").fetchone(),
+                (2, 0),
+            )
         finally:
             legacy.conn.close()
 
@@ -154,6 +160,167 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(error.exception.status_code, 422)
         self.assertEqual(error.exception.response_body, "x" * 300)
 
+    def test_limit_pauses_after_three_failures_until_dashboard_reset(self):
+        travelynx = Mock()
+        travelynx.get_history.return_value = [{"id": 42, "checkin_ts": 1}]
+        travelynx.get_journey.side_effect = ValueError("unavailable")
+        for _ in range(5):
+            sync_one_user(self.user, self.store, travelynx, Mock())
+        self.assertEqual(travelynx.get_journey.call_count, 3)
+        self.assertEqual(
+            self.store.conn.execute("SELECT attempts, attempts_since_reset FROM import_failures").fetchone(),
+            (3, 3),
+        )
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.db_path))
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with urlopen(base + "/") as response:
+            page = response.read().decode("utf-8")
+        self.assertIn("Pausiert", page)
+        self.assertIn("Erneut versuchen", page)
+        match = re.search(r'name="token" value="([^"]+)"', page)
+        if match is None:
+            self.fail("Retry token missing")
+        token = match.group(1)
+
+        def post(origin, form):
+            body = urlencode(form).encode("utf-8")
+            return urlopen(Request(base + "/retry", data=body, headers={"Origin": origin}))
+
+        form = {"user": "Alice", "journey_id": 42, "token": token}
+        with self.assertRaises(HTTPError) as error:
+            post("http://attacker.example", form)
+        self.assertEqual(error.exception.code, 403)
+        error.exception.close()
+        with self.assertRaises(HTTPError) as error:
+            post(base, {**form, "token": "wrong"})
+        self.assertEqual(error.exception.code, 403)
+        error.exception.close()
+        self.assertEqual(self.store.conn.execute("SELECT attempts_since_reset FROM import_failures").fetchone()[0], 3)
+        with post(base, form) as response:
+            self.assertEqual(response.status, 200)
+        with self.assertRaises(HTTPError) as error:
+            post(base, form)
+        self.assertEqual(error.exception.code, 409)
+        error.exception.close()
+        self.assertEqual(
+            self.store.conn.execute("SELECT attempts, attempts_since_reset FROM import_failures").fetchone(),
+            (3, 0),
+        )
+        sync_one_user(self.user, self.store, travelynx, Mock())
+        self.assertEqual(travelynx.get_journey.call_count, 4)
+        self.assertEqual(
+            self.store.conn.execute("SELECT attempts, attempts_since_reset FROM import_failures").fetchone(),
+            (4, 1),
+        )
+
+    def test_rate_limit_wait_survives_reset_and_blocks_sync(self):
+        travelynx = Mock()
+        travelynx.get_history.return_value = [{"id": 42, "checkin_ts": 1}]
+        travelynx.get_journey.side_effect = ValueError("unavailable")
+        for _ in range(3):
+            self.store.record_failure(
+                self.user, 42, "Fahrt erstellen", ValueError("rate limited"), {}, None, None,
+                retry_not_before=2000,
+            )
+        with self.store.conn:
+            self.store.conn.execute("UPDATE import_failures SET attempts_since_reset = 0")
+        with patch("app.main.time.time", return_value=1999):
+            sync_one_user(self.user, self.store, travelynx, Mock())
+        travelynx.get_journey.assert_not_called()
+        with patch("app.main.time.time", return_value=2000):
+            sync_one_user(self.user, self.store, travelynx, Mock())
+        travelynx.get_journey.assert_called_once()
+
+    def test_server_500_stops_after_three_sync_requests(self):
+        travelynx = Mock()
+        travelynx.get_history.return_value = [{"id": 7, "checkin_ts": 1}]
+        travelynx.get_journey.return_value = {
+            "from_eva": 1, "to_eva": 2, "sched_arr_ts": 1,
+            "route": [["A", 1, {}], ["B", 2, {}]],
+        }
+        client = TraewellingClient(1, 3, "", "")
+        timing = {
+            "arrival_planned": 1, "arrival_real": 1,
+            "departure_planned": 1, "departure_real": 1,
+        }
+        response = Mock(status_code=500, text="server error")
+        with patch.object(client, "resolve_operator", return_value="operator-id"), \
+             patch("app.main.resolve_station_id", return_value="station"), \
+             patch("app.main.build_route_times", return_value=[timing, timing]), \
+             patch("app.main.requests.post", return_value=response) as post, \
+             patch("app.main.time.sleep") as sleep:
+            for _ in range(5):
+                sync_one_user(self.user, self.store, travelynx, client)
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(travelynx.get_journey.call_count, 3)
+        self.assertEqual(
+            self.store.conn.execute("SELECT attempts, attempts_since_reset FROM import_failures").fetchone(),
+            (3, 3),
+        )
+        sleep.assert_not_called()
+
+    def test_http_429_cooldown_is_saved_and_survives_reopen(self):
+        travelynx = Mock()
+        travelynx.get_history.return_value = [
+            {"id": 7, "checkin_ts": 1}, {"id": 8, "checkin_ts": 2},
+        ]
+        travelynx.get_journey.return_value = {
+            "from_eva": 1, "to_eva": 2, "sched_arr_ts": 1,
+            "route": [["A", 1, {}], ["B", 2, {}]],
+        }
+        client = TraewellingClient(1, 3, "", "")
+        timing = {
+            "arrival_planned": 1, "arrival_real": 1,
+            "departure_planned": 1, "departure_real": 1,
+        }
+        response = Mock(status_code=429, text="rate limited", headers={"Retry-After": "3600"})
+        with patch.object(client, "resolve_operator", return_value="operator-id"), \
+             patch("app.main.resolve_station_id", return_value="station"), \
+             patch("app.main.build_route_times", return_value=[timing, timing]), \
+             patch("app.main.requests.post", return_value=response) as post, \
+             patch("app.main.time.time", return_value=1000):
+            sync_one_user(self.user, self.store, travelynx, client)
+            self.store.conn.close()
+            self.store = StateStore(self.db_path)
+            sync_one_user(self.user, self.store, travelynx, client)
+        self.assertEqual(post.call_count, 1)
+        travelynx.get_journey.assert_called_once_with(self.user, 7)
+        self.assertEqual(
+            self.store.conn.execute("SELECT attempts_since_reset, retry_not_before FROM import_failures").fetchone(),
+            (1, 4600),
+        )
+        self.assertEqual(
+            self.store.conn.execute("SELECT retry_not_before FROM traewelling_rate_limit").fetchone()[0], 4600,
+        )
+
+    def test_station_lookup_429_pauses_all_imports_without_posting(self):
+        travelynx = Mock()
+        travelynx.get_history.return_value = [{"id": 7, "checkin_ts": 1}, {"id": 8, "checkin_ts": 2}]
+        travelynx.get_journey.return_value = {
+            "from_eva": 1, "to_eva": 2, "from_name": "A", "to_name": "B",
+            "sched_arr_ts": 1, "route": [["A", 1, {}], ["B", 2, {}]],
+        }
+        client = TraewellingClient(1, 3, "", "")
+        response = Mock(status_code=429, text="rate limited", headers={"Retry-After": "3600"})
+        with patch("app.main.requests.get", return_value=response) as get, \
+             patch("app.main.requests.post") as post, \
+             patch("app.main.time.time", return_value=1000):
+            sync_one_user(self.user, self.store, travelynx, client)
+            self.assertIn("Wartezeit für alle Importe", render_dashboard(self.db_path))
+        get.assert_called_once()
+        post.assert_not_called()
+        travelynx.get_journey.assert_called_once_with(self.user, 7)
+        row = self.store.conn.execute(
+            "SELECT stage, retry_not_before FROM import_failures WHERE journey_id = 7"
+        ).fetchone()
+        self.assertEqual(row, ("Bahnhöfe zuordnen", 4600))
+
     def test_http_dashboard_is_read_only_and_handles_missing_database(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.db_path))
         thread = threading.Thread(target=server.serve_forever)
@@ -168,10 +335,16 @@ class DashboardTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as error:
             urlopen(base + "/missing")
         self.assertEqual(error.exception.code, 404)
+        error.exception.close()
+        with self.assertRaises(HTTPError) as error:
+            urlopen(Request(base + "/", headers={"Host": "attacker.example"}))
+        self.assertEqual(error.exception.code, 403)
+        error.exception.close()
         with patch("app.dashboard.render_dashboard", side_effect=sqlite3.OperationalError("unavailable")):
             with self.assertRaises(HTTPError) as error:
                 urlopen(base + "/")
             self.assertEqual(error.exception.code, 503)
+            error.exception.close()
 
         missing = str(Path(self.directory.name) / "missing.db")
         with self.assertRaises(sqlite3.OperationalError):

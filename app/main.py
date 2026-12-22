@@ -9,12 +9,13 @@ from base64 import urlsafe_b64decode
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import atan2, cos, radians, sin, sqrt
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import requests
 
 from app.dashboard import start_dashboard
+from app.retry import MAX_INLINE_RETRY_DELAY, MAX_SYNC_FAILURES, retry_after_timestamp
 
 
 DEFAULT_CONFIG_PATH = "config/config.json"
@@ -86,6 +87,14 @@ class StateStore:
         )
         self.conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS traewelling_rate_limit (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                retry_not_before REAL NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS import_failures (
                 user_name TEXT NOT NULL,
                 journey_id INTEGER NOT NULL,
@@ -104,6 +113,12 @@ class StateStore:
         columns = {row[1] for row in self.conn.execute("PRAGMA table_info(import_failures)")}
         if "diagnostics" not in columns:
             self.conn.execute("ALTER TABLE import_failures ADD COLUMN diagnostics TEXT")
+        if "attempts_since_reset" not in columns:
+            self.conn.execute(
+                "ALTER TABLE import_failures ADD COLUMN attempts_since_reset INTEGER NOT NULL DEFAULT 0"
+            )
+        if "retry_not_before" not in columns:
+            self.conn.execute("ALTER TABLE import_failures ADD COLUMN retry_not_before REAL")
         self.conn.commit()
 
     def is_transferred(self, user_name: str, journey_id: int) -> bool:
@@ -112,6 +127,21 @@ class StateStore:
             (user_name, journey_id),
         )
         return cur.fetchone() is not None
+
+    def is_retry_blocked(self, user_name: str, journey_id: int) -> bool:
+        rate_limit = self.conn.execute(
+            "SELECT retry_not_before FROM traewelling_rate_limit WHERE id = 1"
+        ).fetchone()
+        if rate_limit and rate_limit[0] > time.time():
+            return True
+        row = self.conn.execute(
+            "SELECT attempts_since_reset, retry_not_before FROM import_failures "
+            "WHERE user_name = ? AND journey_id = ?",
+            (user_name, journey_id),
+        ).fetchone()
+        return bool(row and (
+            row[0] >= MAX_SYNC_FAILURES or (row[1] is not None and row[1] > time.time())
+        ))
 
     def mark_transferred(
         self,
@@ -137,6 +167,7 @@ class StateStore:
         self, user: UserConfig, journey_id: int, stage: str, error: Exception,
         journey: Dict[str, Any], operator_name: Optional[str], operator_id: Optional[Any],
         diagnostics: Optional[Dict[str, Any]] = None,
+        retry_not_before: Optional[float] = None,
     ) -> None:
         message = str(error)
         for secret in (user.travelynx_password, user.traewelling_token):
@@ -147,8 +178,9 @@ class StateStore:
                 """
                 INSERT INTO import_failures
                     (user_name, journey_id, attempts, last_failed_at, stage, error,
-                     origin, destination, operator_name, operator_id, diagnostics)
-                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                     origin, destination, operator_name, operator_id, diagnostics,
+                     attempts_since_reset, retry_not_before)
+                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                 ON CONFLICT(user_name, journey_id) DO UPDATE SET
                     attempts = attempts + 1,
                     last_failed_at = excluded.last_failed_at,
@@ -158,7 +190,9 @@ class StateStore:
                     destination = excluded.destination,
                     operator_name = excluded.operator_name,
                     operator_id = excluded.operator_id,
-                    diagnostics = excluded.diagnostics
+                    diagnostics = excluded.diagnostics,
+                    attempts_since_reset = attempts_since_reset + 1,
+                    retry_not_before = excluded.retry_not_before
                 """,
                 (
                     user.name, journey_id, datetime.now(timezone.utc).isoformat(), stage,
@@ -167,8 +201,18 @@ class StateStore:
                     str(journey.get("to_name") or ""),
                     operator_name, str(operator_id) if operator_id is not None else None,
                     json.dumps(diagnostics, ensure_ascii=False) if diagnostics is not None else None,
+                    retry_not_before,
                 ),
             )
+            if retry_not_before is not None:
+                self.conn.execute(
+                    """
+                    INSERT INTO traewelling_rate_limit (id, retry_not_before) VALUES (1, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        retry_not_before = MAX(retry_not_before, excluded.retry_not_before)
+                    """,
+                    (retry_not_before,),
+                )
 
     def get_station_id(self, eva: int) -> Optional[str]:
         cur = self.conn.execute(
@@ -190,10 +234,13 @@ class StateStore:
 
 
 class TraewellingRequestError(RuntimeError):
-    def __init__(self, status_code: int, response_body: str) -> None:
+    def __init__(
+        self, status_code: int, response_body: str, retry_not_before: Optional[float] = None,
+    ) -> None:
         super().__init__(f"HTTP {status_code}: {response_body[:200]}")
         self.status_code = status_code
         self.response_body = response_body
+        self.retry_not_before = retry_not_before
 
 
 class TravelynxClient:
@@ -363,49 +410,46 @@ class TraewellingClient:
             "User-Agent": self.USER_AGENT,
         }
 
-    def _post_with_retry(self, user: UserConfig, endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        url = f"{self.BASE_URL}/{endpoint}"
-        last_error: Optional[Exception] = None
-
+    def _request_with_retry(
+        self, send: Callable[..., requests.Response], user: UserConfig, url: str, **kwargs: Any,
+    ) -> requests.Response:
         for attempt in range(1, self.retry_count + 1):
-            fatal = False
             try:
-                response = requests.post(
-                    url,
-                    headers=self._headers(user),
-                    data=json.dumps(payload),
-                    timeout=self.timeout_seconds,
-                )
-                if 200 <= response.status_code < 300:
-                    if response.text.strip():
-                        return response.json()
-                    return {}
+                response = send(url, headers=self._headers(user), timeout=self.timeout_seconds, **kwargs)
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                logging.warning("Request failed for user=%s attempt=%s error=%s", user.name, attempt, exc)
+                if attempt >= self.retry_count:
+                    raise
+                time.sleep(min(2 * attempt, MAX_INLINE_RETRY_DELAY))
+                continue
 
-                logging.warning(
-                    "POST %s failed for user=%s attempt=%s status=%s body=%s",
-                    endpoint,
-                    user.name,
-                    attempt,
-                    response.status_code,
-                    response.text[:500],
-                )
-                last_error = TraewellingRequestError(response.status_code, response.text)
+            if response.status_code != 429:
+                return response
+            logging.warning("Rate limited for user=%s attempt=%s", user.name, attempt)
+            now = time.time()
+            retry_not_before = retry_after_timestamp(
+                response.headers.get("Retry-After"), now, min(2 * attempt, MAX_INLINE_RETRY_DELAY),
+            )
+            delay = max(0, retry_not_before - time.time())
+            if attempt >= self.retry_count or delay > MAX_INLINE_RETRY_DELAY:
+                raise TraewellingRequestError(response.status_code, response.text, retry_not_before)
+            time.sleep(delay)
 
-                # 4xx responses (except rate limiting) are deterministic; retrying is pointless.
-                if 400 <= response.status_code < 500 and response.status_code != 429:
-                    fatal = True
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
-                logging.warning("POST %s failed for user=%s attempt=%s error=%s", endpoint, user.name, attempt, exc)
+        raise RuntimeError("retry_count must be at least 1")
 
-            if fatal:
-                break
-
-            time.sleep(min(2 * attempt, 10))
-
-        if last_error is None:
-            raise RuntimeError("Unknown error while posting payload")
-        raise last_error
+    def _post_with_retry(self, user: UserConfig, endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        response = self._request_with_retry(
+            requests.post, user, f"{self.BASE_URL}/{endpoint}", data=json.dumps(payload),
+        )
+        if 200 <= response.status_code < 300:
+            if response.text.strip():
+                return response.json()
+            return {}
+        logging.warning(
+            "POST %s failed for user=%s status=%s body=%s",
+            endpoint, user.name, response.status_code, response.text[:500],
+        )
+        raise TraewellingRequestError(response.status_code, response.text)
 
     def create_trip(self, user: UserConfig, payload: Dict[str, Any]) -> int:
         response = self._post_with_retry(user, "trips", payload)
@@ -507,11 +551,10 @@ class TraewellingClient:
         candidates: List[Dict[str, Any]] = []
 
         try:
-            response = requests.get(
+            response = self._request_with_retry(
+                requests.get, user,
                 f"{self.BASE_URL}/stations",
-                headers=self._headers(user),
                 params={"query": query, "limit": 50},
-                timeout=self.timeout_seconds,
             )
             if response.status_code < 400:
                 payload = response.json()
@@ -519,6 +562,8 @@ class TraewellingClient:
                     candidates = payload["data"]
             else:
                 logging.debug("Station search failed query=%s status=%s", query, response.status_code)
+        except (TraewellingRequestError, requests.ConnectionError, requests.Timeout):
+            raise
         except Exception as exc:  # noqa: BLE001
             logging.warning("Station search errored query=%s error=%s", query, exc)
 
@@ -527,10 +572,9 @@ class TraewellingClient:
 
         # Fallback for when the search endpoint is unavailable.
         try:
-            response = requests.get(
+            response = self._request_with_retry(
+                requests.get, user,
                 f"{self.BASE_URL}/trains/station/autocomplete/{quote(query)}",
-                headers=self._headers(user),
-                timeout=self.timeout_seconds,
             )
             if response.status_code >= 400:
                 logging.warning("Station autocomplete failed query=%s status=%s", query, response.status_code)
@@ -538,6 +582,8 @@ class TraewellingClient:
             payload = response.json()
             if isinstance(payload, dict) and isinstance(payload.get("data"), list):
                 return payload["data"]
+        except (TraewellingRequestError, requests.ConnectionError, requests.Timeout):
+            raise
         except Exception as exc:  # noqa: BLE001
             logging.warning("Station autocomplete errored query=%s error=%s", query, exc)
 
@@ -559,11 +605,10 @@ class TraewellingClient:
             "withIdentifiers": "true",
         }
         try:
-            response = requests.get(
+            response = self._request_with_retry(
+                requests.get, user,
                 f"{self.BASE_URL}/stations",
-                headers=self._headers(user),
                 params=params,
-                timeout=self.timeout_seconds,
             )
             if response.status_code >= 400:
                 logging.warning(
@@ -576,6 +621,8 @@ class TraewellingClient:
             payload = response.json()
             if isinstance(payload, dict) and isinstance(payload.get("data"), list):
                 return payload["data"]
+        except (TraewellingRequestError, requests.ConnectionError, requests.Timeout):
+            raise
         except Exception as exc:  # noqa: BLE001
             logging.warning("Station bbox lookup errored lat=%s lon=%s error=%s", latitude, longitude, exc)
 
@@ -804,11 +851,7 @@ class TraewellingClient:
         try:
             # The operators endpoint is cursor paginated (25 per page), so follow links.next.
             while url:
-                response = requests.get(
-                    url,
-                    headers=self._headers(user),
-                    timeout=self.timeout_seconds,
-                )
+                response = self._request_with_retry(requests.get, user, url)
                 response.raise_for_status()
                 payload = response.json()
                 if isinstance(payload, dict) and isinstance(payload.get("data"), list):
@@ -834,6 +877,8 @@ class TraewellingClient:
                 time.time() - started,
                 self.operators_cache_ttl_seconds,
             )
+        except (TraewellingRequestError, requests.ConnectionError, requests.Timeout):
+            raise
         except Exception as exc:  # noqa: BLE001
             logging.warning("Could not load operators list: %s", exc)
             self._operators_cache = operators
@@ -861,12 +906,7 @@ class TraewellingClient:
         logging.info("Operator lookup start query=%s", query)
         try:
             while url:
-                response = requests.get(
-                    url,
-                    headers=self._headers(user),
-                    params=params,
-                    timeout=self.timeout_seconds,
-                )
+                response = self._request_with_retry(requests.get, user, url, params=params)
                 response.raise_for_status()
                 payload = response.json()
                 if isinstance(payload, dict) and isinstance(payload.get("data"), list):
@@ -889,6 +929,8 @@ class TraewellingClient:
                 time.time() - started,
                 self.operators_cache_ttl_seconds,
             )
+        except (TraewellingRequestError, requests.ConnectionError, requests.Timeout):
+            raise
         except Exception as exc:  # noqa: BLE001
             logging.warning("Operator lookup failed query=%s error=%s", query, exc)
             return []
@@ -1484,6 +1526,10 @@ def sync_one_user(
             skipped += 1
             continue
 
+        if store.is_retry_blocked(user.name, journey_id):
+            skipped += 1
+            continue
+
         journey: Dict[str, Any] = {}
         operator_name: Optional[str] = None
         operator_id: Optional[Any] = None
@@ -1689,7 +1735,10 @@ def sync_one_user(
                     "body": exc.response_body,
                 } if isinstance(exc, TraewellingRequestError) else None,
             }
-            store.record_failure(user, journey_id, stage, exc, journey, operator_name, operator_id, diagnostics)
+            retry_not_before = exc.retry_not_before if isinstance(exc, TraewellingRequestError) else None
+            store.record_failure(
+                user, journey_id, stage, exc, journey, operator_name, operator_id, diagnostics, retry_not_before,
+            )
 
     logging.info("Sync done user=%s imported=%s skipped=%s failed=%s", user.name, imported, skipped, failed)
 
