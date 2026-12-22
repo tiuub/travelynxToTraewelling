@@ -36,6 +36,7 @@ Environment variables:
 - `STATE_DB_PATH` (default: `data/state.db`)
 - `DASHBOARD_HOST` (default: `127.0.0.1`)
 - `DASHBOARD_PORT` (default: `8080`; set to `0` to disable)
+- `DASHBOARD_ORIGIN` (optional exact browser-facing origin, such as `https://dashboard.example.internal`)
 
 ## Run with Docker Compose
 
@@ -65,10 +66,20 @@ After three failed sync attempts a journey is paused until **Erneut versuchen**
 is clicked on the dashboard. The button resets the current limit but keeps the
 failure details and total count; the next attempt happens in a later polling
 cycle. Existing failures get three new attempts when upgrading. The restart
-button accepts requests only from the local machine and requires a same-origin
-form token. The dashboard is still not intended for exposure to a network.
-Use `localhost`, `127.0.0.1` or `::1` in the browser; other host names are
-rejected to protect the local dashboard against DNS rebinding.
+button requires a same-origin form token.
+
+By default, the dashboard accepts only `localhost`, `127.0.0.1` or `::1` as
+host names. To use a reverse proxy, set its exact browser-facing origin in the
+Compose `.env` file, including the scheme and any non-default port:
+
+```text
+DASHBOARD_ORIGIN=https://dashboard.example.internal
+```
+
+Recreate the service with `docker compose up -d --build`. Configure the proxy
+to forward the original `Host` header and serve the dashboard at the root path.
+The dashboard still has no authentication; restrict access at the proxy or
+network and use HTTPS. Do not expose it directly to untrusted networks.
 
 Träwelling requests may be repeated up to `retry_count` total HTTP attempts
 for connection failures, timeouts and HTTP 429. HTTP 500 and other non-429

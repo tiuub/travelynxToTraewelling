@@ -11,6 +11,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
 from app.retry import MAX_SYNC_FAILURES
@@ -148,23 +149,65 @@ def render_dashboard(db_path: str, csrf_token: str = "") -> str:
 </main></body></html>"""
 
 
-def make_handler(db_path: str):
+def parse_host(value: str) -> Tuple[str, Optional[int]]:
+    if any(char.isspace() for char in value):
+        raise ValueError("Invalid host")
+    host = urlsplit("//" + value)
+    if (
+        not host.hostname or host.username is not None or host.password is not None
+        or host.path or host.query or host.fragment
+    ):
+        raise ValueError("Invalid host")
+    return host.hostname, host.port
+
+
+def parse_origin(value: str) -> Tuple[str, str, int]:
+    if any(char.isspace() for char in value):
+        raise ValueError("Invalid origin")
+    origin = urlsplit(value)
+    if (
+        origin.scheme not in ("http", "https") or not origin.netloc
+        or origin.path not in ("", "/") or origin.query or origin.fragment
+    ):
+        raise ValueError("Invalid origin")
+    hostname, port = parse_host(origin.netloc)
+    return origin.scheme, hostname, port if port is not None else (443 if origin.scheme == "https" else 80)
+
+
+def make_handler(db_path: str, dashboard_origin: str = ""):
+    trusted_origin = parse_origin(dashboard_origin) if dashboard_origin else None
     csrf_token = secrets.token_urlsafe(32)
 
     class DashboardHandler(BaseHTTPRequestHandler):
-        def is_local_host(self) -> bool:
+        def is_allowed_host(self) -> bool:
             try:
-                host = urlsplit("http://" + self.headers.get("Host", ""))
-                return (
-                    host.hostname in ("localhost", "127.0.0.1", "::1")
-                    and host.username is None and host.password is None
-                    and not host.path and not host.query and not host.fragment
-                )
+                hostname, port = parse_host(self.headers.get("Host", ""))
             except ValueError:
                 return False
+            if hostname in ("localhost", "127.0.0.1", "::1"):
+                return True
+            if trusted_origin is None:
+                return False
+            scheme, trusted_host, trusted_port = trusted_origin
+            actual_port = port if port is not None else (443 if scheme == "https" else 80)
+            return (hostname, actual_port) == (trusted_host, trusted_port)
+
+        def is_allowed_origin(self) -> bool:
+            try:
+                scheme, origin_host, origin_port = parse_origin(self.headers.get("Origin", ""))
+                host, port = parse_host(self.headers.get("Host", ""))
+            except ValueError:
+                return False
+            actual_port = port if port is not None else (443 if scheme == "https" else 80)
+            if (host, actual_port) != (origin_host, origin_port):
+                return False
+            return (
+                (scheme == "http" and host in ("localhost", "127.0.0.1", "::1"))
+                or (scheme, origin_host, origin_port) == trusted_origin
+            )
 
         def do_GET(self) -> None:
-            if not self.is_local_host():
+            if not self.is_allowed_host():
                 self.send_error(403)
                 return
             if urlsplit(self.path).path != "/":
@@ -189,15 +232,7 @@ def make_handler(db_path: str):
             if urlsplit(self.path).path != "/retry":
                 self.send_error(404)
                 return
-            host = self.headers.get("Host", "")
-            try:
-                origin = urlsplit(self.headers.get("Origin", ""))
-                local_origin = (
-                    self.is_local_host() and origin.scheme == "http" and origin.netloc.lower() == host.lower()
-                )
-            except ValueError:
-                local_origin = False
-            if not local_origin:
+            if not self.is_allowed_origin():
                 self.send_error(403)
                 return
             try:
@@ -249,6 +284,7 @@ def start_dashboard(db_path: str) -> None:
         logging.info("Dashboard disabled")
         return
     host = os.getenv("DASHBOARD_HOST", "127.0.0.1")
-    server = ThreadingHTTPServer((host, port), make_handler(db_path))
+    origin = os.getenv("DASHBOARD_ORIGIN", "")
+    server = ThreadingHTTPServer((host, port), make_handler(db_path, origin))
     threading.Thread(target=server.serve_forever, name="dashboard", daemon=True).start()
     logging.info("Dashboard listening on %s:%s", host, port)

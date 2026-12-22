@@ -1,3 +1,4 @@
+import http.client
 import json
 import re
 import sqlite3
@@ -350,6 +351,69 @@ class DashboardTests(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             render_dashboard(missing)
         self.assertFalse(Path(missing).exists())
+
+    def test_reverse_proxy_origin_allows_page_and_protected_retry(self):
+        for origin, host in (
+            ("https://dashboard.example.test:8443", "dashboard.example.test:8443"),
+            ("http://dashboard.example.test:8085", "dashboard.example.test:8085"),
+            ("https://dashboard.example.test", "dashboard.example.test"),
+        ):
+            with self.subTest(origin=origin):
+                for _ in range(3):
+                    self.store.record_failure(self.user, 42, "Fahrt laden", ValueError("error"), {}, None, None)
+                server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.db_path, origin))
+                thread = threading.Thread(target=server.serve_forever)
+                thread.start()
+                try:
+                    def send(method, path, headers, body=None):
+                        with closing(http.client.HTTPConnection("127.0.0.1", server.server_port)) as connection:
+                            connection.request(method, path, body=body, headers=headers)
+                            response = connection.getresponse()
+                            return response.status, response.read().decode("utf-8")
+
+                    status, page = send("GET", "/", {"Host": host})
+                    self.assertEqual(status, 200)
+                    match = re.search(r'name="token" value="([^"]+)"', page)
+                    if match is None:
+                        self.fail("Retry token missing")
+                    form = urlencode({"user": "Alice", "journey_id": 42, "token": match.group(1)})
+                    headers = {
+                        "Host": host, "Origin": origin,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    }
+                    self.assertEqual(send("GET", "/", {"Host": "attacker.example"})[0], 403)
+                    self.assertEqual(
+                        send("POST", "/retry", {**headers, "Origin": "https://attacker.example"}, form)[0],
+                        403,
+                    )
+                    wrong_scheme = origin.replace("https://", "http://") if origin.startswith("https:") else \
+                        origin.replace("http://", "https://")
+                    self.assertEqual(send("POST", "/retry", {**headers, "Origin": wrong_scheme}, form)[0], 403)
+                    self.assertEqual(
+                        send("POST", "/retry", headers, form.replace(match.group(1), "wrong"))[0], 403,
+                    )
+                    self.assertEqual(
+                        self.store.conn.execute("SELECT attempts_since_reset FROM import_failures").fetchone()[0],
+                        3,
+                    )
+                    self.assertEqual(send("POST", "/retry", headers, form)[0], 303)
+                    self.assertEqual(
+                        self.store.conn.execute("SELECT attempts_since_reset FROM import_failures").fetchone()[0],
+                        0,
+                    )
+                finally:
+                    server.shutdown()
+                    thread.join()
+                    server.server_close()
+
+    def test_invalid_reverse_proxy_origin_is_rejected(self):
+        for origin in (
+            "dashboard.example.test", "https://dashboard.example.test/path",
+            "https://user:password@dashboard.example.test", "https://dashboard.example.test:abc",
+        ):
+            with self.subTest(origin=origin):
+                with self.assertRaises(ValueError):
+                    make_handler(self.db_path, origin)
 
 
 if __name__ == "__main__":

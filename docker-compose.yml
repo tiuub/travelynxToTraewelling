@@ -7,6 +7,7 @@ services:
       CONFIG_PATH: /app/config/config.json
       STATE_DB_PATH: /data/state.db
       DASHBOARD_HOST: 0.0.0.0
+      DASHBOARD_ORIGIN: ${DASHBOARD_ORIGIN:-}
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
