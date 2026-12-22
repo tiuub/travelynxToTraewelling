@@ -8,7 +8,7 @@ from binascii import Error as BinasciiError
 from base64 import urlsafe_b64decode
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from math import atan2, cos, radians, sin, sqrt
+from math import atan2, cos, isfinite, radians, sin, sqrt
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
@@ -1353,9 +1353,8 @@ def build_trip_payload(
     else:
         line_name = f"{train_type} {line_no}".strip() if train_type or line_no else "Unknown"
 
-    return {
+    payload = {
         "lineName": line_name,
-        "journeyNumber": line_no,
         "originId": station_origin_id,
         "originDeparturePlanned": origin_departure_planned,
         "originDepartureReal": origin_departure_real,
@@ -1366,6 +1365,19 @@ def build_trip_payload(
         "category": category,
         "stopovers": stopovers,
     }
+    journey_number: Optional[float] = None
+    if re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", line_no):
+        try:
+            journey_number = float(line_no) if "." in line_no or "e" in line_no.lower() else int(line_no)
+        except ValueError:
+            pass
+    if journey_number is not None and journey_number >= 1 and (
+        isinstance(journey_number, int) or isfinite(journey_number)
+    ):
+        payload["journeyNumber"] = journey_number
+    elif journey.get("no") is not None and journey.get("no") != "":
+        logging.warning("Omitting invalid journey number: %r", journey["no"])
+    return payload
 
 
 def build_checkin_payload(

@@ -114,4 +114,5 @@ resets.
 - If no name result carries the expected EVA, the service searches the bounding box around the coordinates reported by travelynx and matches by EVA there.
 - Stations that Träwelling stores without any EVA are matched by exact name within 1 km of the travelynx position.
 - If a station cannot be resolved, the journey is retried in later loops until it succeeds or reaches the failure limit.
+- Travelynx `no` is sent as a numeric `journeyNumber` only when it is finite and at least 1; otherwise the field is omitted. The line name remains unchanged.
 - If creating the trip succeeds but check-in fails, the next sync attempt creates the trip again before retrying check-in.
