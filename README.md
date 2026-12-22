@@ -17,6 +17,7 @@ Python service running in Docker. It periodically:
 - Station ID lookup cache (`eva`/IBNR -> Tr\u00e4welling station ID)
 - Retry support for POST requests
 - Persistent state DB (`/data/state.db` in Docker)
+- Read-only local dashboard for successful and failed imports
 
 ## Configuration
 
@@ -33,12 +34,27 @@ Environment variables:
 
 - `CONFIG_PATH` (default: `config/config.json`)
 - `STATE_DB_PATH` (default: `data/state.db`)
+- `DASHBOARD_HOST` (default: `127.0.0.1`)
+- `DASHBOARD_PORT` (default: `8080`; set to `0` to disable)
 
 ## Run with Docker Compose
 
 ```bash
 docker compose up -d --build
 ```
+
+Open the dashboard at <http://127.0.0.1:8080/>. Docker Compose publishes it
+only on the host's loopback interface. The dashboard has no authentication and
+displays user names, journey information, and error messages; do not expose it
+to untrusted networks.
+
+The success count includes previously stored transfers. Failed journeys and
+their latest error are recorded from the first run with this dashboard onwards;
+older failures cannot be recovered from the database. A failure count is the
+number of failed sync attempts for a journey, not the number of HTTP retries.
+Once a journey succeeds, it disappears from the failure list. Skipping a journey
+does not record a new failure or clear an earlier one. Errors fetching a user's
+history are not included.
 
 ## Notes
 
@@ -48,3 +64,4 @@ docker compose up -d --build
 - Stations that Träwelling stores without any EVA are matched by exact name within 1 km of the travelynx position.
 - If a station cannot be resolved, that journey is skipped and retried in the next loop.
 - If creating the trip succeeds but check-in fails, the service keeps retrying in future cycles until check-in succeeds.
+- Failed journeys have no overall retry limit: they are tried again in later polling cycles while present in the eligible history. Individual POST requests use `retry_count` attempts; HTTP 4xx responses other than 429 stop that request's retries early.

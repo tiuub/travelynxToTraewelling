@@ -14,6 +14,8 @@ from urllib.parse import quote
 
 import requests
 
+from app.dashboard import start_dashboard
+
 
 DEFAULT_CONFIG_PATH = "config/config.json"
 DEFAULT_STATE_DB_PATH = "data/state.db"
@@ -82,6 +84,23 @@ class StateStore:
             )
             """
         )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS import_failures (
+                user_name TEXT NOT NULL,
+                journey_id INTEGER NOT NULL,
+                attempts INTEGER NOT NULL,
+                last_failed_at TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                error TEXT NOT NULL,
+                origin TEXT,
+                destination TEXT,
+                operator_name TEXT,
+                operator_id TEXT,
+                PRIMARY KEY (user_name, journey_id)
+            )
+            """
+        )
         self.conn.commit()
 
     def is_transferred(self, user_name: str, journey_id: int) -> bool:
@@ -98,14 +117,52 @@ class StateStore:
         trip_id: Optional[int],
         checkin_id: Optional[int],
     ) -> None:
-        self.conn.execute(
-            """
-            INSERT OR REPLACE INTO transfers (user_name, journey_id, trip_id, checkin_id, transferred_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (user_name, journey_id, trip_id, checkin_id, datetime.now(timezone.utc).isoformat()),
-        )
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT OR REPLACE INTO transfers (user_name, journey_id, trip_id, checkin_id, transferred_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (user_name, journey_id, trip_id, checkin_id, datetime.now(timezone.utc).isoformat()),
+            )
+            self.conn.execute(
+                "DELETE FROM import_failures WHERE user_name = ? AND journey_id = ?",
+                (user_name, journey_id),
+            )
+
+    def record_failure(
+        self, user: UserConfig, journey_id: int, stage: str, error: Exception,
+        journey: Dict[str, Any], operator_name: Optional[str], operator_id: Optional[Any],
+    ) -> None:
+        message = str(error)
+        for secret in (user.travelynx_password, user.traewelling_token):
+            if secret:
+                message = message.replace(secret, "[redacted]")
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO import_failures
+                    (user_name, journey_id, attempts, last_failed_at, stage, error,
+                     origin, destination, operator_name, operator_id)
+                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_name, journey_id) DO UPDATE SET
+                    attempts = attempts + 1,
+                    last_failed_at = excluded.last_failed_at,
+                    stage = excluded.stage,
+                    error = excluded.error,
+                    origin = excluded.origin,
+                    destination = excluded.destination,
+                    operator_name = excluded.operator_name,
+                    operator_id = excluded.operator_id
+                """,
+                (
+                    user.name, journey_id, datetime.now(timezone.utc).isoformat(), stage,
+                    f"{type(error).__name__}: {message}"[:1000],
+                    str(journey.get("from_name") or ""),
+                    str(journey.get("to_name") or ""),
+                    operator_name, str(operator_id) if operator_id is not None else None,
+                ),
+            )
 
     def get_station_id(self, eva: int) -> Optional[str]:
         cur = self.conn.execute(
@@ -1414,9 +1471,15 @@ def sync_one_user(
             skipped += 1
             continue
 
+        journey: Dict[str, Any] = {}
+        operator_name: Optional[str] = None
+        operator_id: Optional[Any] = None
+        stage = "Fahrt laden"
         try:
             journey = travelynx_client.get_journey(user, journey_id)
+            operator_name, operator_source = extract_operator_name(journey, item)
 
+            stage = "Fahrtdaten prüfen"
             final_arrival_epoch = get_journey_final_arrival_epoch(journey)
             now_epoch = int(time.time())
             if final_arrival_epoch is None:
@@ -1446,6 +1509,7 @@ def sync_one_user(
             from_lat, from_lon = get_latlon(journey, "from_latlon")
             to_lat, to_lon = get_latlon(journey, "to_latlon")
 
+            stage = "Bahnhöfe zuordnen"
             station_origin_id = resolve_station_id(
                 store,
                 traewelling_client,
@@ -1467,6 +1531,7 @@ def sync_one_user(
             if not station_origin_id or not station_destination_id:
                 raise ValueError("Could not resolve origin or destination station ID")
 
+            stage = "Fahrtdaten prüfen"
             route = journey.get("route") or []
             if len(route) < 2:
                 raise ValueError("Journey route is too short")
@@ -1498,6 +1563,7 @@ def sync_one_user(
             trip_destination_name = str(last_stop[0]) if last_stop[0] is not None else ""
             trip_origin_lat, trip_origin_lon = get_stop_coordinates(first_stop)
             trip_destination_lat, trip_destination_lon = get_stop_coordinates(last_stop)
+            stage = "Bahnhöfe zuordnen"
             trip_origin_id = resolve_station_id(
                 store,
                 traewelling_client,
@@ -1519,13 +1585,14 @@ def sync_one_user(
             if not trip_origin_id or not trip_destination_id:
                 raise ValueError("Could not resolve full-route origin or destination station ID")
 
-            operator_name, operator_source = extract_operator_name(journey, item)
+            stage = "Betreiber zuordnen"
             logging.info("Operator source for user=%s journey_id=%s source=%s name=%s", user.name, journey_id, operator_source, operator_name)
 
             operator_id = traewelling_client.resolve_operator(user, operator_name, user.default_operator_id)
             if operator_id is None:
                 raise ValueError("Could not resolve operatorId and no default_operator_id configured")
 
+            stage = "Fahrt vorbereiten"
             category = determine_category(str(journey.get("type") or ""))
             stopovers = build_stopovers(journey, store, traewelling_client, user, route_times)
 
@@ -1569,6 +1636,7 @@ def sync_one_user(
                 stopovers=stopovers,
             )
 
+            stage = "Fahrt erstellen"
             trip_id = traewelling_client.create_trip(user, trip_payload)
 
             line_name = str(trip_payload["lineName"])
@@ -1583,13 +1651,16 @@ def sync_one_user(
                 trip_id=trip_id,
             )
 
+            stage = "Check-in erstellen"
             checkin_id = traewelling_client.create_checkin(user, checkin_payload)
+            stage = "Übertragung speichern"
             store.mark_transferred(user.name, journey_id, trip_id, checkin_id)
             imported += 1
             logging.info("Imported user=%s journey_id=%s trip_id=%s checkin_id=%s", user.name, journey_id, trip_id, checkin_id)
         except Exception as exc:  # noqa: BLE001
             failed += 1
             logging.exception("Failed import user=%s journey_id=%s error=%s", user.name, journey_id, exc)
+            store.record_failure(user, journey_id, stage, exc, journey, operator_name, operator_id)
 
     logging.info("Sync done user=%s imported=%s skipped=%s failed=%s", user.name, imported, skipped, failed)
 
@@ -1640,6 +1711,7 @@ def main() -> None:
         raise ValueError("No users configured")
 
     store = StateStore(state_db_path)
+    start_dashboard(state_db_path)
     run_loop(config, store)
 
 
