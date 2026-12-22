@@ -46,7 +46,10 @@ docker compose up -d --build
 Open the dashboard at <http://127.0.0.1:8080/>. Docker Compose publishes it
 only on the host's loopback interface. The dashboard has no authentication and
 displays user names, journey information, and error messages; do not expose it
-to untrusted networks.
+to untrusted networks. Failure details also store and display the raw Travelynx
+journey/history, generated Träwelling payloads, and any HTTP error response.
+These can contain personal data; protect the database and backups accordingly.
+Authorization headers and login requests are not captured.
 
 The success count includes previously stored transfers. Failed journeys and
 their latest error are recorded from the first run with this dashboard onwards;
@@ -54,7 +57,9 @@ older failures cannot be recovered from the database. A failure count is the
 number of failed sync attempts for a journey, not the number of HTTP retries.
 Once a journey succeeds, it disappears from the failure list. Skipping a journey
 does not record a new failure or clear an earlier one. Errors fetching a user's
-history are not included.
+history are not included. Detailed data is available only for failures recorded
+after upgrading; unavailable payloads were not generated before the failure.
+Only the latest failure details are retained, and removed after a successful sync.
 
 ## Notes
 

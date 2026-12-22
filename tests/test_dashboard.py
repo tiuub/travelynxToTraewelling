@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import tempfile
 import threading
@@ -10,7 +11,7 @@ from urllib.error import HTTPError
 from urllib.request import urlopen
 
 from app.dashboard import make_handler, render_dashboard
-from app.main import StateStore, UserConfig, sync_one_user
+from app.main import StateStore, TraewellingClient, TraewellingRequestError, UserConfig, sync_one_user
 
 
 class DashboardTests(unittest.TestCase):
@@ -65,10 +66,21 @@ class DashboardTests(unittest.TestCase):
                     "PRIMARY KEY (user_name, journey_id))"
                 )
                 conn.execute("INSERT INTO transfers VALUES ('Alice', 9, 10, 11, '2026-01-01')")
+                conn.execute(
+                    "CREATE TABLE import_failures (user_name TEXT NOT NULL, journey_id INTEGER NOT NULL, "
+                    "attempts INTEGER NOT NULL, last_failed_at TEXT NOT NULL, stage TEXT NOT NULL, "
+                    "error TEXT NOT NULL, origin TEXT, destination TEXT, operator_name TEXT, operator_id TEXT, "
+                    "PRIMARY KEY (user_name, journey_id))"
+                )
+                conn.execute(
+                    "INSERT INTO import_failures VALUES ('Alice', 8, 2, '2026-01-01', "
+                    "'Fahrt laden', 'Error', NULL, NULL, NULL, NULL)"
+                )
         legacy = StateStore(legacy_path)
         try:
             self.assertTrue(legacy.is_transferred("Alice", 9))
             self.assertIn('class="number">1</span>Erfolgreich', render_dashboard(legacy_path))
+            self.assertIn("Für diesen älteren Fehler sind keine Details gespeichert", render_dashboard(legacy_path))
         finally:
             legacy.conn.close()
 
@@ -97,6 +109,50 @@ class DashboardTests(unittest.TestCase):
             sync_one_user(self.user, self.store, travelynx, traewelling)
         self.assertTrue(self.store.is_transferred("Alice", 7))
         self.assertNotIn("invalid operator", render_dashboard(self.db_path))
+
+    def test_failed_checkin_stores_raw_payloads_and_server_response(self):
+        travelynx = Mock()
+        history = {"id": 7, "checkin_ts": 1, "note": "<script>history</script>"}
+        journey = {
+            "from_eva": 1, "to_eva": 2, "from_name": "A", "to_name": "B",
+            "sched_arr_ts": 1, "route": [["A", 1, {}], ["B", 2, {}]],
+            "user_data": {"operators": ["Rail Co"]},
+        }
+        travelynx.get_history.return_value = [history]
+        travelynx.get_journey.return_value = journey
+        traewelling = Mock()
+        traewelling.resolve_operator.return_value = "operator-id"
+        traewelling.create_trip.return_value = 123
+        response_body = '{"error": "details <not html>"}'
+        traewelling.create_checkin.side_effect = TraewellingRequestError(422, response_body)
+        timing = {
+            "arrival_planned": 1, "arrival_real": 1,
+            "departure_planned": 1, "departure_real": 1,
+        }
+        with patch("app.main.resolve_station_id", return_value="station"), \
+             patch("app.main.build_route_times", return_value=[timing, timing]):
+            sync_one_user(self.user, self.store, travelynx, traewelling)
+        details = json.loads(self.store.conn.execute("SELECT diagnostics FROM import_failures").fetchone()[0])
+        self.assertEqual(details["travelynx_history"], history)
+        self.assertEqual(details["travelynx_journey"], journey)
+        self.assertEqual(details["trip_payload"], traewelling.create_trip.call_args.args[1])
+        self.assertEqual(details["checkin_payload"], traewelling.create_checkin.call_args.args[1])
+        self.assertEqual(details["traewelling_response"], {"status": 422, "body": response_body})
+        self.assertEqual(details["created_trip_id"], 123)
+        page = render_dashboard(self.db_path)
+        self.assertIn("&lt;script&gt;history&lt;/script&gt;", page)
+        self.assertNotIn("<script>history</script>", page)
+        self.assertIn("details &lt;not html&gt;", page)
+        self.assertIn("journey.user_data.operators", page)
+
+    def test_http_error_preserves_full_response(self):
+        client = TraewellingClient(1, 3, "", "")
+        response = Mock(status_code=422, text="x" * 300)
+        with patch("app.main.requests.post", return_value=response):
+            with self.assertRaises(TraewellingRequestError) as error:
+                client.create_trip(self.user, {"operatorId": "operator-id"})
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertEqual(error.exception.response_body, "x" * 300)
 
     def test_http_dashboard_is_read_only_and_handles_missing_database(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.db_path))

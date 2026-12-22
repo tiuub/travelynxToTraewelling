@@ -1,4 +1,5 @@
 import html
+import json
 import logging
 import os
 import sqlite3
@@ -17,7 +18,7 @@ def render_dashboard(db_path: str) -> str:
         failures = conn.execute(
             """
             SELECT user_name, journey_id, attempts, last_failed_at, stage, error,
-                   origin, destination, operator_name, operator_id
+                   origin, destination, operator_name, operator_id, diagnostics
             FROM import_failures ORDER BY last_failed_at DESC
             """
         ).fetchall()
@@ -25,14 +26,32 @@ def render_dashboard(db_path: str) -> str:
     def text(value: object) -> str:
         return html.escape(str(value) if value else "–")
 
+    def json_section(title: str, value: object) -> str:
+        content = "Nicht verfügbar" if value is None else json.dumps(value, ensure_ascii=False, indent=2)
+        return f"<h4>{html.escape(title)}</h4><pre>{html.escape(content)}</pre>"
+
     rows = []
     for row in failures:
         journey_id = int(row["journey_id"])
+        if row["diagnostics"] is None:
+            details = "<p>Für diesen älteren Fehler sind keine Details gespeichert.</p>"
+        else:
+            diagnostics = json.loads(row["diagnostics"])
+            details = (
+                f'<p>Betreiberquelle: {text(diagnostics["operator_source"])} · '
+                f'Erstellte Trip-ID: {text(diagnostics["created_trip_id"])}</p>'
+                + json_section("Travelynx-History", diagnostics["travelynx_history"])
+                + json_section("Travelynx-Fahrt", diagnostics["travelynx_journey"])
+                + json_section("Träwelling-Trip-Payload", diagnostics["trip_payload"])
+                + json_section("Träwelling-Check-in-Payload", diagnostics["checkin_payload"])
+                + json_section("Träwelling-Fehlerantwort", diagnostics["traewelling_response"])
+            )
         rows.append(
             f'<tr><td>{text(row["user_name"])}</td>'
             f'<td><a href="https://travelynx.de/journey/{journey_id}" '
             f'target="_blank" rel="noopener noreferrer">{journey_id}</a><br>'
-            f'<span class="muted">{text(row["origin"])} → {text(row["destination"])}</span></td>'
+            f'<span class="muted">{text(row["origin"])} → {text(row["destination"])}</span>'
+            f'<details><summary>Details anzeigen</summary>{details}</details></td>'
             f'<td>{text(row["stage"])}<br><span class="error">{text(row["error"])}</span></td>'
             f'<td>{text(row["operator_name"])}<br><span class="muted">'
             f'ID: {text(row["operator_id"])}</span></td>'
@@ -46,7 +65,6 @@ def render_dashboard(db_path: str) -> str:
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="refresh" content="60">
   <title>Import-Dashboard</title>
   <style>
     :root {{ color-scheme: light; font-family: system-ui, sans-serif; color: #17243b; background: #f3f6fa; }}
@@ -60,7 +78,16 @@ def render_dashboard(db_path: str) -> str:
     th, td {{ padding: .8rem; border-bottom: 1px solid #e7edf4; vertical-align: top; }}
     th {{ background: #f8fafc; }} td {{ overflow-wrap: anywhere; }} .error {{ color: #9b302b; }}
     .empty {{ text-align: center; padding: 2rem; color: #596a80; }} a {{ color: #145bb2; }}
+    summary {{ cursor: pointer; color: #145bb2; margin-top: .5rem; }}
+    details {{ min-width: 13rem; }} pre {{ max-width: 40rem; max-height: 25rem; overflow: auto;
+      white-space: pre-wrap; background: #f3f6fa; padding: .7rem; border-radius: .4rem; }}
+    h4 {{ margin-bottom: .3rem; }}
   </style>
+  <script>
+    setInterval(() => {{
+      if (!document.querySelector("details[open]")) window.location.reload();
+    }}, 60000);
+  </script>
 </head>
 <body><main>
   <h1>Import-Dashboard</h1>

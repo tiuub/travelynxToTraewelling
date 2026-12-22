@@ -101,6 +101,9 @@ class StateStore:
             )
             """
         )
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(import_failures)")}
+        if "diagnostics" not in columns:
+            self.conn.execute("ALTER TABLE import_failures ADD COLUMN diagnostics TEXT")
         self.conn.commit()
 
     def is_transferred(self, user_name: str, journey_id: int) -> bool:
@@ -133,6 +136,7 @@ class StateStore:
     def record_failure(
         self, user: UserConfig, journey_id: int, stage: str, error: Exception,
         journey: Dict[str, Any], operator_name: Optional[str], operator_id: Optional[Any],
+        diagnostics: Optional[Dict[str, Any]] = None,
     ) -> None:
         message = str(error)
         for secret in (user.travelynx_password, user.traewelling_token):
@@ -143,8 +147,8 @@ class StateStore:
                 """
                 INSERT INTO import_failures
                     (user_name, journey_id, attempts, last_failed_at, stage, error,
-                     origin, destination, operator_name, operator_id)
-                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+                     origin, destination, operator_name, operator_id, diagnostics)
+                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_name, journey_id) DO UPDATE SET
                     attempts = attempts + 1,
                     last_failed_at = excluded.last_failed_at,
@@ -153,7 +157,8 @@ class StateStore:
                     origin = excluded.origin,
                     destination = excluded.destination,
                     operator_name = excluded.operator_name,
-                    operator_id = excluded.operator_id
+                    operator_id = excluded.operator_id,
+                    diagnostics = excluded.diagnostics
                 """,
                 (
                     user.name, journey_id, datetime.now(timezone.utc).isoformat(), stage,
@@ -161,6 +166,7 @@ class StateStore:
                     str(journey.get("from_name") or ""),
                     str(journey.get("to_name") or ""),
                     operator_name, str(operator_id) if operator_id is not None else None,
+                    json.dumps(diagnostics, ensure_ascii=False) if diagnostics is not None else None,
                 ),
             )
 
@@ -181,6 +187,13 @@ class StateStore:
             (str(eva), station_id, datetime.now(timezone.utc).isoformat()),
         )
         self.conn.commit()
+
+
+class TraewellingRequestError(RuntimeError):
+    def __init__(self, status_code: int, response_body: str) -> None:
+        super().__init__(f"HTTP {status_code}: {response_body[:200]}")
+        self.status_code = status_code
+        self.response_body = response_body
 
 
 class TravelynxClient:
@@ -376,7 +389,7 @@ class TraewellingClient:
                     response.status_code,
                     response.text[:500],
                 )
-                last_error = RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+                last_error = TraewellingRequestError(response.status_code, response.text)
 
                 # 4xx responses (except rate limiting) are deterministic; retrying is pointless.
                 if 400 <= response.status_code < 500 and response.status_code != 429:
@@ -1474,6 +1487,10 @@ def sync_one_user(
         journey: Dict[str, Any] = {}
         operator_name: Optional[str] = None
         operator_id: Optional[Any] = None
+        operator_source: Optional[str] = None
+        trip_payload: Optional[Dict[str, Any]] = None
+        checkin_payload: Optional[Dict[str, Any]] = None
+        trip_id: Optional[int] = None
         stage = "Fahrt laden"
         try:
             journey = travelynx_client.get_journey(user, journey_id)
@@ -1660,7 +1677,19 @@ def sync_one_user(
         except Exception as exc:  # noqa: BLE001
             failed += 1
             logging.exception("Failed import user=%s journey_id=%s error=%s", user.name, journey_id, exc)
-            store.record_failure(user, journey_id, stage, exc, journey, operator_name, operator_id)
+            diagnostics = {
+                "travelynx_history": item,
+                "travelynx_journey": journey if journey else None,
+                "operator_source": operator_source,
+                "trip_payload": trip_payload,
+                "checkin_payload": checkin_payload,
+                "created_trip_id": trip_id,
+                "traewelling_response": {
+                    "status": exc.status_code,
+                    "body": exc.response_body,
+                } if isinstance(exc, TraewellingRequestError) else None,
+            }
+            store.record_failure(user, journey_id, stage, exc, journey, operator_name, operator_id, diagnostics)
 
     logging.info("Sync done user=%s imported=%s skipped=%s failed=%s", user.name, imported, skipped, failed)
 
