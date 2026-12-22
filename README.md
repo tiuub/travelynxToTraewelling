@@ -100,12 +100,12 @@ The dashboard still has no authentication; restrict access at the proxy or
 network and use HTTPS. Do not expose it directly to untrusted networks.
 
 Träwelling requests may be repeated up to `retry_count` total HTTP attempts
-for connection failures, timeouts and HTTP 429. HTTP 500 and other non-429
-responses are not retried within the same sync attempt. The service respects
-`Retry-After` for 429; longer waits are deferred without
-blocking the service thread. To avoid further requests during a rate limit,
-all imports wait until that deadline; it persists across restarts and manual
-resets.
+for connection failures and timeouts. HTTP 500 and other non-429 responses are
+not retried within the same sync attempt. For HTTP 429, the service waits at
+least 60 seconds or the longer `Retry-After` duration before trying again in a
+later sync cycle, without blocking the service thread. All imports wait until
+that deadline; it persists across restarts and manual resets. A rate-limited
+sync still counts toward the three-failure pause.
 
 ## Notes
 

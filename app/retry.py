@@ -7,6 +7,7 @@ from typing import Optional
 
 MAX_SYNC_FAILURES = 3
 MAX_INLINE_RETRY_DELAY = 10
+MIN_RATE_LIMIT_DELAY = 60
 
 
 def retry_after_timestamp(value: Optional[str], now: float, default_delay: float) -> float:

@@ -29,26 +29,23 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(post.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
 
-    def test_429_waits_and_retries_or_defers_long_wait(self):
-        limited = Mock(status_code=429, text="slow down", headers={"Retry-After": "3"})
-        success = Mock(status_code=200, text='{"id": 123}')
-        success.json.return_value = {"id": 123}
-        with patch("app.main.requests.post", side_effect=[limited, success]) as post, \
-             patch("app.main.time.time", return_value=1000), \
-             patch("app.main.time.sleep") as sleep:
-            self.assertEqual(self.client.create_trip(self.user, {}), 123)
-        self.assertEqual(post.call_count, 2)
-        sleep.assert_called_once_with(3)
-
-        limited.headers = {"Retry-After": "3600"}
-        with patch("app.main.requests.post", return_value=limited) as post, \
-             patch("app.main.time.time", return_value=1000), \
-             patch("app.main.time.sleep") as sleep:
-            with self.assertRaises(TraewellingRequestError) as error:
-                self.client.create_trip(self.user, {})
-        self.assertEqual(error.exception.retry_not_before, 4600)
-        self.assertEqual(post.call_count, 1)
-        sleep.assert_not_called()
+    def test_429_defers_for_at_least_60_seconds(self):
+        for headers, deadline in (
+            ({}, 1060),
+            ({"Retry-After": "3"}, 1060),
+            ({"Retry-After": "invalid"}, 1060),
+            ({"Retry-After": "3600"}, 4600),
+        ):
+            limited = Mock(status_code=429, text="slow down", headers=headers)
+            with self.subTest(headers=headers), \
+                 patch("app.main.requests.post", return_value=limited) as post, \
+                 patch("app.main.time.time", return_value=1000), \
+                 patch("app.main.time.sleep") as sleep:
+                with self.assertRaises(TraewellingRequestError) as error:
+                    self.client.create_trip(self.user, {})
+                self.assertEqual(error.exception.retry_not_before, deadline)
+                self.assertEqual(post.call_count, 1)
+                sleep.assert_not_called()
 
     def test_retry_after_accepts_http_date_and_invalid_header_uses_backoff(self):
         self.assertEqual(retry_after_timestamp("Thu, 01 Jan 1970 00:01:40 GMT", 50, 2), 100)

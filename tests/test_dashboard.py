@@ -496,7 +496,7 @@ class DashboardTests(unittest.TestCase):
             "arrival_planned": 1, "arrival_real": 1,
             "departure_planned": 1, "departure_real": 1,
         }
-        response = Mock(status_code=429, text="rate limited", headers={"Retry-After": "3600"})
+        response = Mock(status_code=429, text="rate limited", headers={"Retry-After": "3"})
         with patch.object(client, "resolve_operator", return_value="operator-id"), \
              patch("app.main.resolve_station_id", return_value="station"), \
              patch("app.main.build_route_times", return_value=[timing, timing]), \
@@ -510,11 +510,17 @@ class DashboardTests(unittest.TestCase):
         travelynx.get_journey.assert_called_once_with(self.user, 7)
         self.assertEqual(
             self.store.conn.execute("SELECT attempts_since_reset, retry_not_before FROM import_failures").fetchone(),
-            (1, 4600),
+            (1, 1060),
         )
         self.assertEqual(
-            self.store.conn.execute("SELECT retry_not_before FROM traewelling_rate_limit").fetchone()[0], 4600,
+            self.store.conn.execute("SELECT retry_not_before FROM traewelling_rate_limit").fetchone()[0], 1060,
         )
+        with patch("app.main.time.time", return_value=1059):
+            self.assertTrue(self.store.is_retry_blocked("Alice", 7))
+            self.assertTrue(self.store.is_retry_blocked("Alice", 8))
+        with patch("app.main.time.time", return_value=1060):
+            self.assertFalse(self.store.is_retry_blocked("Alice", 7))
+            self.assertFalse(self.store.is_retry_blocked("Alice", 8))
 
     def test_station_lookup_429_pauses_all_imports_without_posting(self):
         travelynx = Mock()

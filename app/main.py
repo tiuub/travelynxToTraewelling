@@ -15,7 +15,7 @@ from urllib.parse import quote
 import requests
 
 from app.dashboard import start_dashboard
-from app.retry import MAX_INLINE_RETRY_DELAY, MAX_SYNC_FAILURES, retry_after_timestamp
+from app.retry import MAX_INLINE_RETRY_DELAY, MAX_SYNC_FAILURES, MIN_RATE_LIMIT_DELAY, retry_after_timestamp
 from app.stations import journey_station_evas
 
 
@@ -473,13 +473,11 @@ class TraewellingClient:
                 return response
             logging.warning("Rate limited for user=%s attempt=%s", user.name, attempt)
             now = time.time()
-            retry_not_before = retry_after_timestamp(
-                response.headers.get("Retry-After"), now, min(2 * attempt, MAX_INLINE_RETRY_DELAY),
+            retry_not_before = max(
+                now + MIN_RATE_LIMIT_DELAY,
+                retry_after_timestamp(response.headers.get("Retry-After"), now, MIN_RATE_LIMIT_DELAY),
             )
-            delay = max(0, retry_not_before - time.time())
-            if attempt >= self.retry_count or delay > MAX_INLINE_RETRY_DELAY:
-                raise TraewellingRequestError(response.status_code, response.text, retry_not_before)
-            time.sleep(delay)
+            raise TraewellingRequestError(response.status_code, response.text, retry_not_before)
 
         raise RuntimeError("retry_count must be at least 1")
 
